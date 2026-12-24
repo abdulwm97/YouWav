@@ -113,7 +113,8 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            release-assets/YouWav-Setup-${{ needs.build-windows.outputs.version }}.exe
+            release-assets/installer/YouWav-Setup-${{ needs.build-windows.outputs.version }}.exe
             release-assets/YouWav-${{ needs.build-windows.outputs.version }}-win64-portable.zip
             release-assets/SHA256SUMS.txt
