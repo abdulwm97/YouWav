@@ -7,9 +7,13 @@ system PATH.
 
 from __future__ import annotations
 
+import ctypes
+import ipaddress
 import json
+import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,7 +21,8 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
+from urllib.parse import urlparse
 
 from version import APP_NAME, APP_VERSION
 
@@ -34,21 +39,43 @@ BIT_DEPTHS = {
     "32-bit Float": "pcm_f32le",
 }
 
+BYTES_PER_SAMPLE = {
+    "16-bit PCM": 2,
+    "24-bit PCM": 3,
+    "32-bit Float": 4,
+}
+
 CHANNELS = {
     "Stereo (2 ch)": 2,
     "Mono (1 ch)": 1,
 }
 
-WINDOWS_RESERVED_NAMES = {
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    *(f"COM{i}" for i in range(1, 10)),
-    *(f"LPT{i}" for i in range(1, 10)),
-}
+WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(0, 10)),
+        *(f"LPT{i}" for i in range(0, 10)),
+    }
+)
+
+DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = (
+    "youtube.com",
+    "youtu.be",
+)
+
+BUNDLED_DOC_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+    }
+)
 
 PROGRESS_PREFIX = "YT2WAV_PROG:"
+MAX_STDERR_LINES = 500
+MAX_STDERR_BYTES = 65536
 
 
 class ConversionCancelled(Exception):
@@ -57,6 +84,56 @@ class ConversionCancelled(Exception):
 
 class MissingBinaryError(FileNotFoundError):
     """Raised when a required bundled binary is missing from bin/."""
+
+
+@dataclass(frozen=True)
+class ConversionLimits:
+    """Configurable safety and resource limits (set individual caps to None to disable)."""
+
+    max_playlist_items: Optional[int] = 200
+    max_filesize: Optional[str] = "500M"
+    allow_live_streams: bool = False
+    allowed_hosts: Optional[tuple[str, ...]] = DEFAULT_ALLOWED_HOSTS
+    block_private_hosts: bool = True
+    min_free_disk_headroom_bytes: int = 50 * 1024 * 1024
+
+    @classmethod
+    def from_env(cls, *, allow_other_hosts: bool = False) -> ConversionLimits:
+        """Build limits with optional environment variable overrides."""
+        playlist_raw = os.environ.get("YOUWAV_MAX_PLAYLIST_ITEMS", "").strip().lower()
+        max_playlist: Optional[int] = cls.max_playlist_items
+        if playlist_raw in ("0", "none", "unlimited"):
+            max_playlist = None
+        elif playlist_raw.isdigit():
+            max_playlist = int(playlist_raw)
+
+        size_raw = os.environ.get("YOUWAV_MAX_FILESIZE", "").strip()
+        max_size: Optional[str] = cls.max_filesize
+        if size_raw.lower() in ("0", "none", "unlimited"):
+            max_size = None
+        elif size_raw and re.fullmatch(r"\d+(\.\d+)?[KMGTP]?i?B?", size_raw, re.IGNORECASE):
+            max_size = size_raw
+
+        hosts_env = os.environ.get("YOUWAV_ALLOWED_HOSTS", "").strip()
+        if allow_other_hosts or hosts_env.lower() in ("*", "any", "none"):
+            allowed_hosts: Optional[tuple[str, ...]] = None
+        elif hosts_env:
+            parsed = tuple(h.strip().lower() for h in hosts_env.split(",") if h.strip())
+            allowed_hosts = parsed or DEFAULT_ALLOWED_HOSTS
+        else:
+            allowed_hosts = DEFAULT_ALLOWED_HOSTS
+
+        allow_live = os.environ.get("YOUWAV_ALLOW_LIVE", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        return cls(
+            max_playlist_items=max_playlist,
+            max_filesize=max_size,
+            allow_live_streams=allow_live,
+            allowed_hosts=allowed_hosts,
+        )
 
 
 @dataclass(frozen=True)
@@ -73,6 +150,19 @@ class ToolStatus:
     path: Path
     exists: bool
     version: str
+    ok: bool = True
+
+
+def _redact_user_home(value: str) -> str:
+    """Replace the local user home directory prefix with %USERPROFILE% / ~ for privacy."""
+    home = str(Path.home())
+    if not home:
+        return value
+    replacement = "%USERPROFILE%" if sys.platform == "win32" else "~"
+    if sys.platform == "win32":
+        pattern = re.compile(re.escape(home), re.IGNORECASE)
+        return pattern.sub(lambda _m: replacement, value)
+    return value.replace(home, replacement)
 
 
 @dataclass(frozen=True)
@@ -87,17 +177,18 @@ class DiagnosticsInfo:
     deno: ToolStatus
     ffmpeg: ToolStatus
 
-    def to_report_text(self) -> str:
+    def to_report_text(self, *, redact_home: bool = True) -> str:
+        fmt = _redact_user_home if redact_home else (lambda s: s)
         lines = [
             f"{self.app_name} v{self.app_version}",
-            f"Install Dir : {self.install_dir}",
-            f"Bin Dir     : {self.bin_dir} ({'Writable' if self.bin_writable else 'Read-only'})",
+            f"Install Dir : {fmt(str(self.install_dir))}",
+            f"Bin Dir     : {fmt(str(self.bin_dir))} ({'Writable' if self.bin_writable else 'Read-only'})",
             f"Packaged    : {'Yes (frozen exe)' if self.frozen else 'No (source/dev)'}",
             "",
             "Bundled Tools:",
-            f"  yt-dlp : {self.yt_dlp.version} [{self.yt_dlp.path}]",
-            f"  deno   : {self.deno.version} [{self.deno.path}]",
-            f"  ffmpeg : {self.ffmpeg.version} [{self.ffmpeg.path}]",
+            f"  yt-dlp : {self.yt_dlp.version} (ok={self.yt_dlp.ok}) [{fmt(str(self.yt_dlp.path))}]",
+            f"  deno   : {self.deno.version} (ok={self.deno.ok}) [{fmt(str(self.deno.path))}]",
+            f"  ffmpeg : {self.ffmpeg.version} (ok={self.ffmpeg.ok}) [{fmt(str(self.ffmpeg.path))}]",
         ]
         return "\n".join(lines)
 
@@ -114,6 +205,12 @@ class AudioSettings:
             raise ValueError(f"Unsupported bit depth: {self.bit_depth}")
         return BIT_DEPTHS[self.bit_depth]
 
+    @property
+    def bytes_per_sample(self) -> int:
+        if self.bit_depth not in BYTES_PER_SAMPLE:
+            raise ValueError(f"Unsupported bit depth: {self.bit_depth}")
+        return BYTES_PER_SAMPLE[self.bit_depth]
+
 
 @dataclass
 class TrackItem:
@@ -129,6 +226,16 @@ class TrackItem:
     output_path: Optional[str] = None
     error: Optional[str] = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+
+
+def harden_windows_dll_search_order() -> None:
+    """Remove the current working directory from the Windows DLL search path."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.kernel32.SetDllDirectoryW("")
+    except Exception:
+        pass
 
 
 def _subprocess_creationflags() -> int:
@@ -156,7 +263,7 @@ def get_bin_dir(base_dir: Optional[Path] = None) -> Path:
 
 def resolve_tool_paths(bin_dir: Optional[Path] = None) -> ToolPaths:
     """Resolve explicit binary paths inside bin/ without consulting PATH."""
-    target_bin = bin_dir or get_bin_dir()
+    target_bin = (bin_dir or get_bin_dir()).resolve()
     ext = ".exe" if sys.platform == "win32" else ""
     return ToolPaths(
         bin_dir=target_bin,
@@ -215,11 +322,12 @@ def is_bin_dir_writable(bin_dir: Optional[Path] = None) -> bool:
 def probe_tool_version(name: str, exe_path: Path, args: list[str]) -> ToolStatus:
     """Query a bundled binary for its version string without relying on PATH."""
     if not exe_path.is_file():
-        return ToolStatus(name=name, path=exe_path, exists=False, version="Missing")
+        return ToolStatus(name=name, path=exe_path, exists=False, version="Missing", ok=False)
 
     try:
         proc = subprocess.run(
             [str(exe_path), *args],
+            cwd=str(exe_path.parent),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -229,16 +337,25 @@ def probe_tool_version(name: str, exe_path: Path, args: list[str]) -> ToolStatus
         )
         raw = (proc.stdout or proc.stderr or "").strip()
         first_line = raw.splitlines()[0].strip() if raw else "Unknown"
+        if proc.returncode != 0:
+            return ToolStatus(
+                name=name,
+                path=exe_path,
+                exists=True,
+                version=f"Error (exit {proc.returncode}: {first_line[:60]})",
+                ok=False,
+            )
         if name == "ffmpeg" and first_line.lower().startswith("ffmpeg version "):
-            # Condense e.g. "ffmpeg version N-12345-... Copyright ..." -> "N-12345-..."
             parts = first_line.split()
             if len(parts) >= 3:
                 first_line = parts[2]
         elif name == "deno" and first_line.lower().startswith("deno "):
             first_line = first_line.split()[1]
-        return ToolStatus(name=name, path=exe_path, exists=True, version=first_line)
+        return ToolStatus(name=name, path=exe_path, exists=True, version=first_line, ok=True)
     except Exception as exc:
-        return ToolStatus(name=name, path=exe_path, exists=True, version=f"Error ({exc})")
+        return ToolStatus(
+            name=name, path=exe_path, exists=True, version=f"Error ({exc})", ok=False
+        )
 
 
 def get_diagnostics(bin_dir: Optional[Path] = None) -> DiagnosticsInfo:
@@ -252,14 +369,14 @@ def get_diagnostics(bin_dir: Optional[Path] = None) -> DiagnosticsInfo:
         bin_dir=tools.bin_dir,
         bin_writable=is_bin_dir_writable(tools.bin_dir),
         frozen=bool(getattr(sys, "frozen", False)),
-        yt_dlp=probe_tool_version("yt-dlp", tools.yt_dlp, ["--version"]),
+        yt_dlp=probe_tool_version("yt-dlp", tools.yt_dlp, ["--ignore-config", "--version"]),
         deno=probe_tool_version("deno", tools.deno, ["--version"]),
         ffmpeg=probe_tool_version("ffmpeg", tools.ffmpeg, ["-version"]),
     )
 
 
 def update_yt_dlp(bin_dir: Optional[Path] = None) -> tuple[bool, str]:
-    """Run in-app self-update on bundled bin/yt-dlp.exe via ``yt-dlp -U``."""
+    """Run pinned in-app self-update on bundled bin/yt-dlp.exe with verification and rollback."""
     tools = resolve_tool_paths(bin_dir)
     yt_dlp_exe = require_tool(tools.yt_dlp, "yt-dlp")
 
@@ -272,7 +389,8 @@ def update_yt_dlp(bin_dir: Optional[Path] = None) -> tuple[bool, str]:
 
     try:
         proc = subprocess.run(
-            [str(yt_dlp_exe), "-U"],
+            [str(yt_dlp_exe), "--ignore-config", "--update-to", "yt-dlp/yt-dlp@stable"],
+            cwd=str(tools.bin_dir),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -283,19 +401,43 @@ def update_yt_dlp(bin_dir: Optional[Path] = None) -> tuple[bool, str]:
         output = "\n".join(
             part.strip() for part in (proc.stdout, proc.stderr) if part and part.strip()
         ).strip()
-        if proc.returncode == 0:
-            return True, output or "yt-dlp update check completed."
-        return False, output or f"yt-dlp exited with code {proc.returncode}."
+        if proc.returncode != 0:
+            return False, output or f"yt-dlp exited with code {proc.returncode}."
+
+        check = probe_tool_version("yt-dlp", yt_dlp_exe, ["--ignore-config", "--version"])
+        if not check.ok:
+            backup = yt_dlp_exe.with_name(yt_dlp_exe.name + ".old")
+            if backup.is_file():
+                try:
+                    os.replace(backup, yt_dlp_exe)
+                    return (
+                        False,
+                        f"Updated yt-dlp failed health check ({check.version}); rolled back to previous version.",
+                    )
+                except OSError as exc:
+                    return (
+                        False,
+                        f"Updated yt-dlp failed health check ({check.version}) and rollback failed: {exc}",
+                    )
+            return False, f"Updated yt-dlp failed health check: {check.version}"
+
+        return True, output or f"yt-dlp is ready ({check.version})."
     except Exception as exc:
         return False, f"Failed to run yt-dlp update: {exc}"
 
 
 def read_bundled_doc(filename: str) -> str:
-    """Read a bundled documentation/license file (e.g. LICENSE, THIRD_PARTY_NOTICES.md)."""
-    base = get_app_base_dir()
+    """Read an allowlisted bundled documentation/license file safely."""
+    if filename not in BUNDLED_DOC_ALLOWLIST:
+        raise ValueError(f"Unsupported bundled document: {filename}")
+    base = get_app_base_dir().resolve()
     for candidate in (base / filename, base / "_internal" / filename):
-        if candidate.is_file():
-            return candidate.read_text(encoding="utf-8", errors="replace")
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved.is_relative_to(base) and resolved.is_file():
+            return resolved.read_text(encoding="utf-8", errors="replace")
     return f"{filename} not found in {base}."
 
 
@@ -319,8 +461,8 @@ def parse_timestamp(value: str) -> Optional[float]:
             f"Invalid timestamp '{value}'. Use numbers in SS, MM:SS, or HH:MM:SS format."
         ) from exc
 
-    if any(n < 0 for n in nums):
-        raise ValueError(f"Timestamp '{value}' cannot be negative.")
+    if any(not math.isfinite(n) or n < 0 for n in nums):
+        raise ValueError(f"Timestamp '{value}' must be a finite non-negative number.")
 
     if len(parts) == 1:
         return nums[0]
@@ -364,7 +506,7 @@ def validate_trim_range(
 
 def format_duration(seconds: Optional[float]) -> str:
     """Format seconds as MM:SS or HH:MM:SS."""
-    if seconds is None or seconds < 0:
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
         return "--:--"
     total = int(round(seconds))
     hours, rem = divmod(total, 3600)
@@ -374,33 +516,125 @@ def format_duration(seconds: Optional[float]) -> str:
     return f"{minutes}:{secs:02d}"
 
 
-def sanitize_filename(name: str, max_length: int = 160) -> str:
+def sanitize_filename(name: str, max_length: int = 120) -> str:
     """Sanitize a string into a safe Windows/cross-platform filename stem."""
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     if not cleaned:
         cleaned = "untitled"
-    if cleaned.upper() in WINDOWS_RESERVED_NAMES:
-        cleaned = f"_{cleaned}"
-    return cleaned[:max_length].rstrip(" .") or "untitled"
+
+    cleaned = cleaned[:max_length].rstrip(" .") or "untitled"
+
+    # Windows reserves device names even with extensions or trailing spaces before a dot
+    # (e.g. CON, CON.part1, NUL .txt, COM1.wav).
+    device_part = cleaned.split(".", 1)[0].rstrip(" ").upper()
+    if device_part in WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"[:max_length].rstrip(" .") or "untitled"
+
+    return cleaned
+
+
+def _verify_path_within_dir(output_dir: Path, target: Path) -> None:
+    resolved_dir = output_dir.resolve()
+    if target.is_symlink():
+        raise OSError(f"Refusing to write through symlink: {target}")
+    if target.parent.resolve() != resolved_dir:
+        raise OSError(f"Output path escapes target directory: {target}")
 
 
 def unique_output_path(output_dir: Path, stem: str, suffix: str = ".wav") -> Path:
-    """Return a non-colliding file path in output_dir."""
+    """Return a non-colliding file path strictly inside output_dir."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    candidate = output_dir / f"{stem}{suffix}"
+    safe_stem = sanitize_filename(stem)
+    candidate = output_dir / f"{safe_stem}{suffix}"
+    _verify_path_within_dir(output_dir, candidate)
     if not candidate.exists():
         return candidate
     counter = 1
     while True:
-        candidate = output_dir / f"{stem} ({counter}){suffix}"
+        candidate = output_dir / f"{safe_stem} ({counter}){suffix}"
+        _verify_path_within_dir(output_dir, candidate)
         if not candidate.exists():
             return candidate
         counter += 1
 
 
+def reserve_unique_output_path(output_dir: Path, stem: str, suffix: str = ".wav") -> Path:
+    """Atomically reserve a unique non-colliding file path in output_dir (O_CREAT|O_EXCL)."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = sanitize_filename(stem)
+    counter = 0
+    while True:
+        name = f"{safe_stem}{suffix}" if counter == 0 else f"{safe_stem} ({counter}){suffix}"
+        candidate = output_dir / name
+        _verify_path_within_dir(output_dir, candidate)
+        try:
+            fd = os.open(str(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            return candidate
+        except FileExistsError:
+            counter += 1
+
+
+def _is_private_or_local_host(hostname: str) -> bool:
+    host = hostname.strip().lower().rstrip(".")
+    if host in ("localhost", "ip6-localhost", "ip6-loopback") or host.endswith(
+        (".localhost", ".local", ".internal")
+    ):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def validate_url(
+    url: str,
+    allowed_hosts: Optional[Iterable[str]] = DEFAULT_ALLOWED_HOSTS,
+    block_private_hosts: bool = True,
+) -> str:
+    """Validate URL scheme, syntax, option-injection safety, and optional host allowlist."""
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("URL cannot be empty.")
+    if cleaned.startswith("-"):
+        raise ValueError(f"Invalid URL (starts with '-'): {cleaned}")
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError(f"Invalid URL (contains whitespace or control characters): {cleaned}")
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme '{parsed.scheme}': only http/https allowed.")
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if not hostname:
+        raise ValueError(f"URL is missing a hostname: {cleaned}")
+
+    if block_private_hosts and _is_private_or_local_host(hostname):
+        raise ValueError(f"Refusing local/private network URL: {hostname}")
+
+    if allowed_hosts is not None:
+        normalized = [h.strip().lower().lstrip(".") for h in allowed_hosts if h.strip()]
+        if normalized and not any(
+            hostname == domain or hostname.endswith("." + domain) for domain in normalized
+        ):
+            raise ValueError(
+                f"Host '{hostname}' is not in the allowed list ({', '.join(normalized)}). "
+                "Uncheck 'YouTube links only' (or set YOUWAV_ALLOWED_HOSTS=*) to allow other sites."
+            )
+
+    return cleaned
+
+
 def extract_urls_from_text(raw_text: str) -> list[str]:
-    """Extract cleaned URLs from multi-line or space-separated text."""
+    """Extract cleaned HTTP(S) URLs from multi-line or space-separated text."""
     urls: list[str] = []
     seen: set[str] = set()
     for line in raw_text.splitlines():
@@ -421,6 +655,8 @@ def build_yt_dlp_base_args(tools: ToolPaths) -> list[str]:
     ffmpeg_exe = require_tool(tools.ffmpeg, "ffmpeg")
     return [
         str(yt_dlp_exe),
+        "--ignore-config",
+        "--no-cookies-from-browser",
         "--no-js-runtimes",
         "--js-runtimes",
         f"deno:{deno_exe}",
@@ -429,20 +665,102 @@ def build_yt_dlp_base_args(tools: ToolPaths) -> list[str]:
     ]
 
 
+def _run_streaming_process(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    on_stdout_line: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> tuple[int, str]:
+    """Run a subprocess draining stderr concurrently and supporting immediate cancellation."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=_subprocess_creationflags(),
+    )
+
+    stderr_chunks: list[str] = []
+    stderr_bytes = 0
+
+    def _drain_stderr() -> None:
+        nonlocal stderr_bytes
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            if len(stderr_chunks) < MAX_STDERR_LINES and stderr_bytes < MAX_STDERR_BYTES:
+                stderr_chunks.append(line)
+                stderr_bytes += len(line)
+
+    done_event = threading.Event()
+
+    def _watch_cancel() -> None:
+        assert cancel_event is not None
+        while not done_event.is_set():
+            if cancel_event.wait(timeout=0.1):
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                break
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+    cancel_thread: Optional[threading.Thread] = None
+    if cancel_event is not None:
+        cancel_thread = threading.Thread(target=_watch_cancel, daemon=True)
+        cancel_thread.start()
+
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            if cancel_event and cancel_event.is_set():
+                raise ConversionCancelled("Operation cancelled by user.")
+            if on_stdout_line:
+                on_stdout_line(raw_line)
+
+        return_code = proc.wait()
+        if cancel_event and cancel_event.is_set():
+            raise ConversionCancelled("Operation cancelled by user.")
+        return return_code, "".join(stderr_chunks)
+    finally:
+        done_event.set()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        err_thread.join(timeout=3)
+        if cancel_thread is not None:
+            cancel_thread.join(timeout=1)
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+
 def resolve_urls(
     urls: list[str],
     expand_playlists: bool = True,
     default_trim_start: str = "",
     default_trim_end: str = "",
     bin_dir: Optional[Path] = None,
+    limits: Optional[ConversionLimits] = None,
 ) -> tuple[list[TrackItem], list[str]]:
-    """Resolve one or more YouTube video/playlist URLs into TrackItem entries.
+    """Resolve one or more video/playlist URLs into TrackItem entries.
 
     Invokes bundled ``bin/yt-dlp.exe`` with explicit ``deno.exe`` and ``ffmpeg.exe`` paths.
     Returns ``(tracks, warnings)``.
     """
     tracks: list[TrackItem] = []
     warnings: list[str] = []
+    active_limits = limits or ConversionLimits()
 
     try:
         tools = resolve_tool_paths(bin_dir)
@@ -450,7 +768,17 @@ def resolve_urls(
     except MissingBinaryError as exc:
         return [], [str(exc)]
 
-    for url in urls:
+    for raw_url in urls:
+        try:
+            url = validate_url(
+                raw_url,
+                allowed_hosts=active_limits.allowed_hosts,
+                block_private_hosts=active_limits.block_private_hosts,
+            )
+        except ValueError as exc:
+            warnings.append(str(exc))
+            continue
+
         cmd = [
             *base_cmd,
             "--dump-single-json",
@@ -460,13 +788,16 @@ def resolve_urls(
         ]
         if expand_playlists:
             cmd.append("--flat-playlist")
+            if active_limits.max_playlist_items is not None:
+                cmd.extend(["--playlist-end", str(active_limits.max_playlist_items)])
         else:
             cmd.append("--no-playlist")
-        cmd.append(url)
+        cmd.extend(["--", url])
 
         try:
             proc = subprocess.run(
                 cmd,
+                cwd=str(tools.bin_dir),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -506,12 +837,24 @@ def resolve_urls(
                 entry_url = entry.get("webpage_url") or entry.get("url")
                 if entry_url and not entry_url.startswith(("http://", "https://")):
                     entry_id = entry.get("id") or entry_url
-                    entry_url = f"https://www.youtube.com/watch?v={entry_id}"
+                    if re.fullmatch(r"[A-Za-z0-9_-]{6,32}", str(entry_id)):
+                        entry_url = f"https://www.youtube.com/watch?v={entry_id}"
+                    else:
+                        continue
                 if not entry_url:
+                    continue
+                try:
+                    safe_entry_url = validate_url(
+                        entry_url,
+                        allowed_hosts=active_limits.allowed_hosts,
+                        block_private_hosts=active_limits.block_private_hosts,
+                    )
+                except ValueError as exc:
+                    warnings.append(f"Skipped playlist item: {exc}")
                     continue
                 tracks.append(
                     TrackItem(
-                        url=entry_url,
+                        url=safe_entry_url,
                         title=entry.get("title") or "Untitled Video",
                         channel=entry.get("channel") or entry.get("uploader") or "",
                         duration=entry.get("duration"),
@@ -520,7 +863,15 @@ def resolve_urls(
                     )
                 )
         else:
-            video_url = info.get("webpage_url") or url
+            raw_video_url = info.get("webpage_url") or url
+            try:
+                video_url = validate_url(
+                    raw_video_url,
+                    allowed_hosts=active_limits.allowed_hosts,
+                    block_private_hosts=active_limits.block_private_hosts,
+                )
+            except ValueError:
+                video_url = url
             tracks.append(
                 TrackItem(
                     url=video_url,
@@ -543,8 +894,18 @@ def build_ffmpeg_wav_command(
     start_sec: Optional[float] = None,
     end_sec: Optional[float] = None,
 ) -> list[str]:
-    """Construct an FFmpeg command that decodes input audio to uncompressed PCM WAV."""
-    cmd = [ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error", "-i", str(input_path)]
+    """Construct an FFmpeg command that decodes local input audio to uncompressed PCM WAV."""
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+        str(input_path),
+    ]
 
     # Placing -ss and -to after -i gives sample-accurate trimming on local audio files.
     if start_sec is not None:
@@ -583,6 +944,9 @@ def transcode_to_wav(
     bin_dir: Optional[Path] = None,
 ) -> Path:
     """Transcode a local audio/media file to WAV with optional trimming and progress."""
+    if cancel_event and cancel_event.is_set():
+        raise ConversionCancelled("Conversion cancelled by user.")
+
     ffmpeg = ffmpeg_exe or get_ffmpeg_exe(bin_dir)
     cmd = build_ffmpeg_wav_command(
         ffmpeg_exe=ffmpeg,
@@ -601,51 +965,30 @@ def transcode_to_wav(
         elif expected_duration is not None:
             target_duration = max(0.1, expected_duration - eff_start)
 
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=_subprocess_creationflags(),
-    )
+    def handle_stdout(raw_line: str) -> None:
+        line = raw_line.strip()
+        if line.startswith("out_time_us=") and target_duration and target_duration > 0:
+            val = line.split("=", 1)[1]
+            if val.isdigit():
+                elapsed_sec = int(val) / 1_000_000.0
+                ratio = min(0.99, max(0.0, elapsed_sec / target_duration))
+                if progress_callback:
+                    progress_callback(ratio, f"Converting {int(ratio * 100)}%")
+        elif line == "progress=end":
+            if progress_callback:
+                progress_callback(1.0, "Finalizing WAV...")
 
     try:
-        assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            if cancel_event and cancel_event.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                raise ConversionCancelled("Conversion cancelled by user.")
-
-            line = raw_line.strip()
-            if line.startswith("out_time_us=") and target_duration and target_duration > 0:
-                val = line.split("=", 1)[1]
-                if val.isdigit():
-                    elapsed_sec = int(val) / 1_000_000.0
-                    ratio = min(0.99, max(0.0, elapsed_sec / target_duration))
-                    if progress_callback:
-                        progress_callback(ratio, f"Converting {int(ratio * 100)}%")
-            elif line == "progress=end":
-                if progress_callback:
-                    progress_callback(1.0, "Finalizing WAV...")
-
-        stderr_output = proc.stderr.read() if proc.stderr else ""
-        return_code = proc.wait()
-
-        if cancel_event and cancel_event.is_set():
-            raise ConversionCancelled("Conversion cancelled by user.")
-
+        return_code, stderr_output = _run_streaming_process(
+            cmd,
+            cwd=input_path.parent,
+            on_stdout_line=handle_stdout,
+            cancel_event=cancel_event,
+        )
         if return_code != 0:
             raise RuntimeError(f"FFmpeg failed (exit {return_code}): {stderr_output.strip()}")
-
         if not output_path.exists() or output_path.stat().st_size == 0:
             raise RuntimeError("FFmpeg completed but produced an empty WAV file.")
-
         return output_path
     except Exception:
         if output_path.exists():
@@ -654,11 +997,6 @@ def transcode_to_wav(
             except OSError:
                 pass
         raise
-    finally:
-        if proc.stdout:
-            proc.stdout.close()
-        if proc.stderr:
-            proc.stderr.close()
 
 
 def _parse_yt_dlp_progress_line(line: str) -> Optional[tuple[float, str]]:
@@ -672,12 +1010,50 @@ def _parse_yt_dlp_progress_line(line: str) -> Optional[tuple[float, str]]:
         pct = max(0.0, min(100.0, float(pct_clean)))
     except ValueError:
         return None
+    if not math.isfinite(pct):
+        return None
     speed_clean = speed_str.strip()
     if speed_clean and speed_clean.upper() not in ("N/A", "NA", "UNKNOWN"):
         detail = f"Downloading {int(pct)}% • {speed_clean}"
     else:
         detail = f"Downloading {int(pct)}%"
     return pct / 100.0, detail
+
+
+def estimate_wav_bytes(
+    duration_sec: Optional[float],
+    settings: AudioSettings,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+) -> Optional[int]:
+    """Estimate uncompressed PCM WAV output size in bytes when duration is known."""
+    eff_start = start_sec or 0.0
+    if end_sec is not None:
+        eff_duration = max(0.0, end_sec - eff_start)
+    elif duration_sec is not None and math.isfinite(duration_sec) and duration_sec > 0:
+        eff_duration = max(0.0, duration_sec - eff_start)
+    else:
+        return None
+    return int(eff_duration * settings.sample_rate * settings.bytes_per_sample * settings.channels) + 4096
+
+
+def check_sufficient_disk_space(
+    output_dir: Path,
+    estimated_bytes: Optional[int],
+    headroom_bytes: int = 50 * 1024 * 1024,
+) -> None:
+    """Raise RuntimeError if output_dir lacks estimated space plus safety headroom."""
+    if estimated_bytes is None:
+        return
+    output_dir.mkdir(parents=True, exist_ok=True)
+    free_bytes = shutil.disk_usage(output_dir).free
+    required = estimated_bytes + max(0, headroom_bytes)
+    if free_bytes < required:
+        need_mb = required / (1024 * 1024)
+        free_mb = free_bytes / (1024 * 1024)
+        raise RuntimeError(
+            f"Insufficient disk space in {output_dir}: need ~{need_mb:.0f} MB, only {free_mb:.0f} MB free."
+        )
 
 
 def convert_track(
@@ -687,6 +1063,7 @@ def convert_track(
     status_callback: Optional[Callable[[str, float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     bin_dir: Optional[Path] = None,
+    limits: Optional[ConversionLimits] = None,
 ) -> Path:
     """Download best audio stream using bundled yt-dlp.exe + deno.exe and convert via ffmpeg.exe.
 
@@ -695,9 +1072,20 @@ def convert_track(
     if cancel_event and cancel_event.is_set():
         raise ConversionCancelled("Cancelled before starting.")
 
+    active_limits = limits or ConversionLimits()
+    safe_url = validate_url(
+        track.url,
+        allowed_hosts=active_limits.allowed_hosts,
+        block_private_hosts=active_limits.block_private_hosts,
+    )
     tools = resolve_tool_paths(bin_dir)
     base_cmd = build_yt_dlp_base_args(tools)
     start_sec, end_sec = validate_trim_range(track.trim_start, track.trim_end, track.duration)
+
+    est_bytes = estimate_wav_bytes(track.duration, settings, start_sec, end_sec)
+    check_sufficient_disk_space(
+        output_dir, est_bytes, headroom_bytes=active_limits.min_free_disk_headroom_bytes
+    )
 
     def emit(status: str, progress: float, detail: str = "") -> None:
         if status_callback:
@@ -721,51 +1109,29 @@ def convert_track(
             f"download:{PROGRESS_PREFIX}%(progress._percent_str)s|%(progress._speed_str)s",
             "-o",
             out_template,
-            track.url,
         ]
+        if not active_limits.allow_live_streams:
+            dl_cmd.extend(["--match-filter", "!is_live & !is_upcoming"])
+        if active_limits.max_filesize:
+            dl_cmd.extend(["--max-filesize", active_limits.max_filesize])
+        dl_cmd.extend(["--", safe_url])
 
-        proc = subprocess.Popen(
+        def on_dl_stdout(raw_line: str) -> None:
+            parsed = _parse_yt_dlp_progress_line(raw_line.strip())
+            if parsed is not None:
+                dl_ratio, detail = parsed
+                emit("Downloading", 0.05 + dl_ratio * 0.60, detail)
+
+        return_code, stderr_output = _run_streaming_process(
             dl_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=_subprocess_creationflags(),
+            cwd=tmp_path,
+            on_stdout_line=on_dl_stdout,
+            cancel_event=cancel_event,
         )
-
-        try:
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                if cancel_event and cancel_event.is_set():
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                    raise ConversionCancelled("Download cancelled by user.")
-
-                line = raw_line.strip()
-                parsed = _parse_yt_dlp_progress_line(line)
-                if parsed is not None:
-                    dl_ratio, detail = parsed
-                    emit("Downloading", 0.05 + dl_ratio * 0.60, detail)
-
-            stderr_output = proc.stderr.read() if proc.stderr else ""
-            return_code = proc.wait()
-
-            if cancel_event and cancel_event.is_set():
-                raise ConversionCancelled("Download cancelled by user.")
-
-            if return_code != 0:
-                err_lines = [ln.strip() for ln in stderr_output.splitlines() if ln.strip()]
-                err_summary = err_lines[-1] if err_lines else f"yt-dlp exited with code {return_code}"
-                raise RuntimeError(err_summary)
-        finally:
-            if proc.stdout:
-                proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
+        if return_code != 0:
+            err_lines = [ln.strip() for ln in stderr_output.splitlines() if ln.strip()]
+            err_summary = err_lines[-1] if err_lines else f"yt-dlp exited with code {return_code}"
+            raise RuntimeError(err_summary)
 
         candidates = [
             p
@@ -773,19 +1139,20 @@ def convert_track(
             if p.is_file() and not p.name.endswith((".part", ".ytdl"))
         ]
         if not candidates:
-            raise RuntimeError("Downloaded audio file could not be located.")
+            raise RuntimeError(
+                "No audio stream downloaded (video may be a live stream or exceed max filesize)."
+            )
         downloaded_file = candidates[0]
 
         if cancel_event and cancel_event.is_set():
             raise ConversionCancelled("Cancelled after download.")
 
-        stem = sanitize_filename(track.title)
+        stem = sanitize_filename(track.title, max_length=120)
         if start_sec is not None or end_sec is not None:
             s_tag = format_duration(start_sec or 0.0).replace(":", "-")
             e_tag = format_duration(end_sec).replace(":", "-") if end_sec is not None else "end"
-            stem = f"{stem} [{s_tag}_to_{e_tag}]"
+            stem = sanitize_filename(f"{stem} [{s_tag}_to_{e_tag}]", max_length=150)
 
-        final_path = unique_output_path(output_dir, stem, ".wav")
         sr_khz = (
             settings.sample_rate // 1000
             if settings.sample_rate % 1000 == 0
@@ -796,9 +1163,12 @@ def convert_track(
         def on_ffmpeg_progress(ratio: float, detail: str) -> None:
             emit("Converting", 0.70 + ratio * 0.29, detail)
 
+        # Transcode inside the private temp directory first, then atomically reserve and place
+        # the final output to prevent TOCTOU overwrites or symlink escapes in output_dir.
+        staged_wav = tmp_path / "output.wav"
         transcode_to_wav(
             input_path=downloaded_file,
-            output_path=final_path,
+            output_path=staged_wav,
             settings=settings,
             start_sec=start_sec,
             end_sec=end_sec,
@@ -807,6 +1177,20 @@ def convert_track(
             cancel_event=cancel_event,
             ffmpeg_exe=str(tools.ffmpeg),
         )
+
+        final_path = reserve_unique_output_path(output_dir, stem, ".wav")
+        try:
+            try:
+                os.replace(str(staged_wav), str(final_path))
+            except OSError:
+                # Cross-device move (e.g. C:\Temp -> D:\Downloads)
+                shutil.copyfile(str(staged_wav), str(final_path))
+        except Exception:
+            try:
+                final_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
         emit("Done", 1.0, final_path.name)
         return final_path

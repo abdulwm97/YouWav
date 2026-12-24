@@ -19,12 +19,14 @@ from converter import (
     SAMPLE_RATES,
     AudioSettings,
     ConversionCancelled,
+    ConversionLimits,
     DiagnosticsInfo,
     TrackItem,
     convert_track,
     extract_urls_from_text,
     format_duration,
     get_diagnostics,
+    harden_windows_dll_search_order,
     read_bundled_doc,
     resolve_urls,
     update_yt_dlp,
@@ -43,11 +45,23 @@ STATUS_COLORS = {
 }
 
 
+def _windows_explorer_exe() -> str:
+    system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    candidate = system_root / "explorer.exe"
+    return str(candidate)
+
+
+def _is_unc_path(raw_path: str) -> bool:
+    stripped = raw_path.strip()
+    return stripped.startswith("\\\\") or stripped.startswith("//")
+
+
 class AboutDiagnosticsDialog(ctk.CTkToplevel):
     """Modal window showing bundled tool versions, yt-dlp self-updater, and licenses."""
 
-    def __init__(self, master: ctk.CTk) -> None:
+    def __init__(self, master: YouTubeToWavApp) -> None:
         super().__init__(master)
+        self._parent_app = master
         self.title(f"About & Diagnostics — {APP_NAME}")
         self.geometry("680x540")
         self.minsize(600, 460)
@@ -113,7 +127,6 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
         self.diag_tab.grid_columnconfigure(0, weight=1)
         self.diag_tab.grid_rowconfigure(2, weight=1)
 
-        # Environment card
         env_card = ctk.CTkFrame(
             self.diag_tab,
             corner_radius=8,
@@ -161,7 +174,6 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
         )
         self.writable_badge.grid(row=1, column=2, sticky="e", padx=(0, 12), pady=(2, 10))
 
-        # Tool versions table
         tools_card = ctk.CTkFrame(
             self.diag_tab,
             corner_radius=8,
@@ -172,8 +184,7 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
         tools_card.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 10))
         tools_card.grid_columnconfigure(2, weight=1)
 
-        headers = ("Component", "Version", "Resolved Path")
-        for col, text in enumerate(headers):
+        for col, text in enumerate(("Component", "Version", "Resolved Path")):
             ctk.CTkLabel(
                 tools_card,
                 text=text,
@@ -211,12 +222,10 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
             path_lbl.grid(row=idx, column=2, sticky="ew", padx=12, pady=5)
             self._tool_labels[key] = (ver_lbl, path_lbl)
 
-        # Pad bottom of tools table
         ctk.CTkFrame(tools_card, height=4, fg_color="transparent").grid(
             row=4, column=0, columnspan=3
         )
 
-        # Action bar + update log output
         actions = ctk.CTkFrame(self.diag_tab, fg_color="transparent")
         actions.grid(row=2, column=0, sticky="nsew", padx=6, pady=(0, 4))
         actions.grid_columnconfigure(0, weight=1)
@@ -280,7 +289,7 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
         self.update_log.grid(row=1, column=0, sticky="nsew")
         self._set_log_text(
             "Bundled binaries are resolved explicitly from bin/ without relying on system PATH.\n"
-            "Use 'Check / Update yt-dlp' to update yt-dlp.exe in place whenever YouTube changes."
+            "Use 'Check / Update yt-dlp' to update yt-dlp.exe from yt-dlp/yt-dlp@stable."
         )
 
     def _build_legal_tab(self) -> None:
@@ -346,16 +355,26 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
             ("ffmpeg", info.ffmpeg),
         ):
             ver_lbl, path_lbl = self._tool_labels[key]
-            ver_color = ("#15803D", "#4ADE80") if tool.exists else ("#DC2626", "#F87171")
+            healthy = tool.exists and tool.ok
+            ver_color = ("#15803D", "#4ADE80") if healthy else ("#DC2626", "#F87171")
             ver_lbl.configure(text=tool.version, text_color=ver_color)
             path_lbl.configure(text=str(tool.path))
 
     def _on_update_ytdlp(self) -> None:
         if self._is_updating:
             return
+        if self._parent_app._is_converting or self._parent_app._is_fetching:
+            messagebox.showwarning(
+                "Busy",
+                "Please wait for active metadata fetching or conversions to finish before updating yt-dlp.",
+            )
+            return
+
         self._is_updating = True
         self.update_ytdlp_btn.configure(state="disabled", text="Updating...")
-        self._set_log_text("Running bundled bin/yt-dlp.exe -U ...\n")
+        self._set_log_text(
+            "Running bundled bin/yt-dlp.exe --ignore-config --update-to yt-dlp/yt-dlp@stable ...\n"
+        )
 
         def worker() -> None:
             ok, output = update_yt_dlp()
@@ -371,14 +390,17 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
         prefix = "[OK]\n" if ok else "[FAILED]\n"
         self._set_log_text(prefix + output)
         self.refresh_diagnostics()
+        self._parent_app._check_tools_status()
 
     def _copy_report(self) -> None:
         if not self._diagnostics:
             return
         self.clipboard_clear()
-        self.clipboard_append(self._diagnostics.to_report_text())
+        self.clipboard_append(self._diagnostics.to_report_text(redact_home=True))
         self.copy_btn.configure(text="Copied!")
-        self.after(1500, lambda: self.winfo_exists() and self.copy_btn.configure(text="Copy Report"))
+        self.after(
+            1500, lambda: self.winfo_exists() and self.copy_btn.configure(text="Copy Report")
+        )
 
 
 class TrackRow(ctk.CTkFrame):
@@ -404,7 +426,6 @@ class TrackRow(ctk.CTkFrame):
 
         self.grid_columnconfigure(0, weight=1)
 
-        # Top row: Title + Trim inputs + Action button
         top_frame = ctk.CTkFrame(self, fg_color="transparent")
         top_frame.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
         top_frame.grid_columnconfigure(0, weight=1)
@@ -434,7 +455,6 @@ class TrackRow(ctk.CTkFrame):
         )
         self.meta_label.grid(row=1, column=0, sticky="ew")
 
-        # Per-track trim inputs
         trim_frame = ctk.CTkFrame(top_frame, fg_color="transparent")
         trim_frame.grid(row=0, column=1, sticky="e", padx=(0, 8))
 
@@ -474,7 +494,6 @@ class TrackRow(ctk.CTkFrame):
         if track.trim_end:
             self.end_entry.insert(0, track.trim_end)
 
-        # Action button (Remove / Reveal)
         self.action_btn = ctk.CTkButton(
             top_frame,
             text="Remove",
@@ -489,7 +508,6 @@ class TrackRow(ctk.CTkFrame):
         )
         self.action_btn.grid(row=0, column=2, sticky="e")
 
-        # Bottom row: Status text + progress bar
         bottom_frame = ctk.CTkFrame(self, fg_color="transparent")
         bottom_frame.grid(row=1, column=0, sticky="ew", padx=12, pady=(2, 10))
         bottom_frame.grid_columnconfigure(1, weight=1)
@@ -597,6 +615,7 @@ class YouTubeToWavApp(ctk.CTk):
     """Main desktop application window."""
 
     def __init__(self) -> None:
+        harden_windows_dll_search_order()
         super().__init__()
 
         ctk.set_appearance_mode("Dark")
@@ -616,6 +635,7 @@ class YouTubeToWavApp(ctk.CTk):
         default_out = Path.home() / "Downloads" / "YouWav"
         self.output_dir_var = tk.StringVar(value=str(default_out))
         self.expand_playlists_var = tk.BooleanVar(value=True)
+        self.youtube_only_var = tk.BooleanVar(value=True)
         self.sample_rate_var = tk.StringVar(value="44.1 kHz (CD)")
         self.bit_depth_var = tk.StringVar(value="16-bit PCM")
         self.channels_var = tk.StringVar(value="Stereo (2 ch)")
@@ -706,6 +726,16 @@ class YouTubeToWavApp(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
         ).grid(row=0, column=0, sticky="w")
 
+        self.youtube_only_cb = ctk.CTkCheckBox(
+            url_top,
+            text="YouTube links only",
+            variable=self.youtube_only_var,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            checkbox_width=18,
+            checkbox_height=18,
+        )
+        self.youtube_only_cb.grid(row=0, column=1, sticky="e", padx=(0, 12))
+
         self.expand_playlists_cb = ctk.CTkCheckBox(
             url_top,
             text="Expand playlists",
@@ -714,7 +744,7 @@ class YouTubeToWavApp(ctk.CTk):
             checkbox_width=18,
             checkbox_height=18,
         )
-        self.expand_playlists_cb.grid(row=0, column=1, sticky="e")
+        self.expand_playlists_cb.grid(row=0, column=2, sticky="e")
 
         self.url_textbox = ctk.CTkTextbox(
             url_card,
@@ -1081,6 +1111,9 @@ class YouTubeToWavApp(ctk.CTk):
         )
         self.convert_btn.grid(row=0, column=2)
 
+    def _current_limits(self) -> ConversionLimits:
+        return ConversionLimits.from_env(allow_other_hosts=not self.youtube_only_var.get())
+
     def _check_tools_status(self) -> None:
         def worker() -> None:
             info = get_diagnostics()
@@ -1096,9 +1129,18 @@ class YouTubeToWavApp(ctk.CTk):
             for tool in (info.yt_dlp, info.deno, info.ffmpeg)
             if not tool.exists
         ]
+        unhealthy = [
+            tool.name
+            for tool in (info.yt_dlp, info.deno, info.ffmpeg)
+            if tool.exists and not tool.ok
+        ]
         if missing:
             self.overall_status_label.configure(
                 text=f"Missing bundled binaries in bin/: {', '.join(missing)}  (see Diagnostics)"
+            )
+        elif unhealthy:
+            self.overall_status_label.configure(
+                text=f"Bundled tool error: {', '.join(unhealthy)} failed health check  (see Diagnostics)"
             )
         else:
             self.overall_status_label.configure(
@@ -1137,22 +1179,37 @@ class YouTubeToWavApp(ctk.CTk):
             self.output_dir_var.set(chosen)
 
     def _open_output_folder(self) -> None:
-        folder = Path(self.output_dir_var.get().strip() or Path.home() / "Downloads")
-        folder.mkdir(parents=True, exist_ok=True)
-        if sys.platform == "win32":
-            os.startfile(str(folder))
-        else:
-            subprocess.Popen(["xdg-open", str(folder)])
+        raw_dir = self.output_dir_var.get().strip() or str(Path.home() / "Downloads")
+        if _is_unc_path(raw_dir):
+            if not messagebox.askyesno(
+                "Open Network Folder?",
+                f"This path points to a network share:\n{raw_dir}\n\nOpen it anyway?",
+            ):
+                return
+        folder = Path(raw_dir)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if not folder.is_dir():
+                raise OSError(f"Not a directory: {folder}")
+            if sys.platform == "win32":
+                subprocess.Popen([_windows_explorer_exe(), str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except OSError as exc:
+            messagebox.showerror("Cannot Open Folder", f"Could not open folder:\n{exc}")
 
     def _reveal_file(self, file_path: str) -> None:
         path = Path(file_path)
-        if not path.exists():
+        if not path.is_file():
             messagebox.showwarning("File Not Found", f"The file no longer exists:\n{file_path}")
             return
-        if sys.platform == "win32":
-            subprocess.Popen(["explorer", "/select,", str(path)])
-        else:
-            subprocess.Popen(["xdg-open", str(path.parent)])
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen([_windows_explorer_exe(), f"/select,{path}"])
+            else:
+                subprocess.Popen(["xdg-open", str(path.parent)])
+        except OSError as exc:
+            messagebox.showerror("Cannot Open File Location", str(exc))
 
     def _apply_default_trim_to_queue(self) -> None:
         start = self.default_start_entry.get().strip()
@@ -1182,7 +1239,7 @@ class YouTubeToWavApp(ctk.CTk):
         if not urls:
             messagebox.showinfo(
                 "No URLs Found",
-                "Please paste at least one valid YouTube URL (starting with http:// or https://).",
+                "Please paste at least one valid URL (starting with http:// or https://).",
             )
             return
 
@@ -1195,6 +1252,7 @@ class YouTubeToWavApp(ctk.CTk):
             return
 
         expand_playlists = self.expand_playlists_var.get()
+        limits = self._current_limits()
         self._is_fetching = True
         self.add_btn.configure(state="disabled", text="Fetching...")
         self.fetch_hint_label.configure(text=f"Reading metadata for {len(urls)} link(s)...")
@@ -1205,6 +1263,7 @@ class YouTubeToWavApp(ctk.CTk):
                 expand_playlists=expand_playlists,
                 default_trim_start=default_start,
                 default_trim_end=default_end,
+                limits=limits,
             )
             self.after(0, lambda: self._on_urls_resolved(tracks, warnings))
 
@@ -1218,7 +1277,8 @@ class YouTubeToWavApp(ctk.CTk):
         if tracks:
             self.url_textbox.delete("1.0", "end")
             for track in tracks:
-                self._add_track_row(track)
+                self._add_track_row(track, reflow=False)
+            self._reflow_queue()
             self.overall_status_label.configure(
                 text=f"Added {len(tracks)} track(s) to queue."
             )
@@ -1229,7 +1289,7 @@ class YouTubeToWavApp(ctk.CTk):
                 summary += f"\n...and {len(warnings) - 5} more warning(s)."
             messagebox.showwarning("Some URLs Could Not Be Loaded", summary)
 
-    def _add_track_row(self, track: TrackItem) -> None:
+    def _add_track_row(self, track: TrackItem, *, reflow: bool = True) -> None:
         if self.empty_label.winfo_ismapped():
             self.empty_label.grid_forget()
 
@@ -1241,7 +1301,8 @@ class YouTubeToWavApp(ctk.CTk):
         )
         self._rows[track.id] = row
         self._row_order.append(track.id)
-        self._reflow_queue()
+        if reflow:
+            self._reflow_queue()
 
     def _remove_track(self, track_id: str) -> None:
         if self._is_converting:
@@ -1321,16 +1382,18 @@ class YouTubeToWavApp(ctk.CTk):
                 )
                 return
 
-        output_dir = Path(
-            self.output_dir_var.get().strip() or Path.home() / "Downloads" / "YouWav"
-        )
+        raw_out = self.output_dir_var.get().strip() or str(Path.home() / "Downloads" / "YouWav")
+        output_dir = Path(raw_out)
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
+            if not output_dir.is_dir():
+                raise OSError(f"Not a directory: {output_dir}")
         except OSError as exc:
             messagebox.showerror("Invalid Output Folder", f"Could not create folder:\n{exc}")
             return
 
         settings = self._get_audio_settings()
+        limits = self._current_limits()
         self._cancel_event.clear()
         self._set_converting_state(True)
         self.overall_progress.set(0)
@@ -1387,6 +1450,7 @@ class YouTubeToWavApp(ctk.CTk):
                         settings=settings,
                         status_callback=on_track_update,
                         cancel_event=self._cancel_event,
+                        limits=limits,
                     )
                     completed += 1
                     self.after(
@@ -1483,6 +1547,7 @@ class YouTubeToWavApp(ctk.CTk):
 
 
 def main() -> None:
+    harden_windows_dll_search_order()
     app = YouTubeToWavApp()
     app.mainloop()
 

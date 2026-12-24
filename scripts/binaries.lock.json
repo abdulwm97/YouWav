@@ -1,0 +1,30 @@
+{
+  "yt-dlp": {
+    "version": "2026.12.12",
+    "filename": "yt-dlp.exe",
+    "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe",
+    "archive": false,
+    "sha256": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
+    "max_bytes": 67108864
+  },
+  "deno": {
+    "version": "2.9.10",
+    "filename": "deno.exe",
+    "url": "https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-pc-windows-msvc.zip",
+    "archive": true,
+    "archive_sha256": "a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d",
+    "archive_member_suffix": "deno.exe",
+    "sha256": "428008ea031e5de664a50d321e1f628bde45d6d40d333e861868b1af412340b2",
+    "max_bytes": 157286400
+  },
+  "ffmpeg": {
+    "version": "N-130659-g2e805fa820-win64-lgpl",
+    "filename": "ffmpeg.exe",
+    "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-24-14-01/ffmpeg-N-130659-g2e805fa820-win64-lgpl.zip",
+    "archive": true,
+    "archive_sha256": "8b54a534d3b547b286297130b9f2ac5cd1ddb6a876d87e7399c34a2643001381",
+    "archive_member_suffix": "bin/ffmpeg.exe",
+    "sha256": "d0f74185d30a265f12d1f9119c863322cb00e87dcff24a588016a82527f83cfa",
+    "max_bytes": 262144000
+  }
+}
