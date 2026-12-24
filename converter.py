@@ -238,8 +238,8 @@ class DiagnosticsInfo:
 
 @dataclass(frozen=True)
 class AudioSettings:
-    sample_rate: int = 44100
-    bit_depth: str = "16-bit PCM"
+    sample_rate: int = 48000
+    bit_depth: str = "24-bit PCM"
     channels: int = STEREO_CHANNELS
 
     def __post_init__(self) -> None:

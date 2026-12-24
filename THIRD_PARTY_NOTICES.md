@@ -6,7 +6,7 @@ YouWav bundles and uses the following open-source software components. Each comp
 
 ## FFmpeg
 - **Website:** https://ffmpeg.org/
-- **Bundled Build Source:** BtbN FFmpeg-Builds (`win64-lgpl`) — https://github.com/BtbN/FFmpeg-Builds
+- **Bundled Build Source:** BtbN FFmpeg-Builds (`win64-lgpl`) - https://github.com/BtbN/FFmpeg-Builds
 - **License:** GNU Lesser General Public License (LGPL) version 2.1 or later
 
 FFmpeg is a trademark of Fabrice Bellard. YouWav invokes the standalone `ffmpeg.exe` binary as an external process and does not statically link FFmpeg libraries into YouWav's executable. The LGPL build configuration and corresponding FFmpeg source code are available at https://ffmpeg.org/download.html and https://github.com/BtbN/FFmpeg-Builds.

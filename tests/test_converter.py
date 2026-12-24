@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -13,6 +14,16 @@ from pathlib import Path
 from unittest import mock
 
 import app
+from settings import (
+    DEFAULT_BIT_DEPTH,
+    DEFAULT_SAMPLE_RATE,
+    DEFAULT_THEME,
+    UserSettings,
+    load_settings,
+    normalize_theme,
+    save_settings,
+    theme_to_ui_label,
+)
 from converter import (
     AudioSettings,
     ConversionCancelled,
@@ -260,12 +271,14 @@ class TestAppStateAndUX(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         clear_last_tool_error()
+        cls._tmp_settings = tempfile.TemporaryDirectory()
+        cls._settings_path = Path(cls._tmp_settings.name) / "settings.json"
         # Prevent background startup diagnostics thread from racing with tests
         cls._check_patch = mock.patch.object(
             app.YouTubeToWavApp, "_check_tools_status", lambda _self: None
         )
         cls._check_patch.start()
-        cls.window = app.YouTubeToWavApp()
+        cls.window = app.YouTubeToWavApp(settings_path=cls._settings_path)
         cls.window.withdraw()
         cls._initial_expand_playlists = cls.window.expand_playlists_var.get()
         cls._initial_output_dir = cls.window.output_dir_var.get()
@@ -276,6 +289,7 @@ class TestAppStateAndUX(unittest.TestCase):
         if cls.window.winfo_exists():
             cls.window.destroy()
         cls._check_patch.stop()
+        cls._tmp_settings.cleanup()
 
     def setUp(self) -> None:
         clear_last_tool_error()
@@ -284,9 +298,12 @@ class TestAppStateAndUX(unittest.TestCase):
         self.window._tools_error_text = None
         self.window._cancel_event.clear()
         self.window._clear_all()
-        self.window.url_textbox.delete("1.0", "end")
+        self.window._clear_url_input()
+        self.window._show_url_placeholder()
         self.window.expand_playlists_var.set(False)
         self.window.output_dir_var.set(str(get_default_output_dir()))
+        self.window.theme_menu.set("Dark")
+        app.apply_theme_mode("dark")
         self.window._sync_busy_controls()
         self.window._update_idle_footer()
 
@@ -307,6 +324,12 @@ class TestAppStateAndUX(unittest.TestCase):
         self.assertFalse(hasattr(self.window, "ch_menu"))
         self.assertFalse(hasattr(self.window, "channels_var"))
         self.assertFalse(hasattr(self.window, "more_options_btn"))
+        self.assertEqual(self.window.sample_rate_var.get(), "48 kHz (Studio)")
+        self.assertEqual(self.window.bit_depth_var.get(), "24-bit PCM")
+        self.assertEqual(
+            self.window._get_audio_settings(),
+            AudioSettings(sample_rate=48000, bit_depth="24-bit PCM"),
+        )
         self.assertEqual(self.window._get_audio_settings().channels, 2)
         self.assertEqual(
             self.window.overall_status_label.cget("text"),
@@ -357,12 +380,12 @@ class TestAppStateAndUX(unittest.TestCase):
         )
         text, is_error = app.format_tools_status(missing_ffmpeg)
         self.assertTrue(is_error)
-        self.assertEqual(text, "FFmpeg unavailable — see Diagnostics")
+        self.assertEqual(text, "FFmpeg unavailable - see Diagnostics")
 
         self.window._apply_tools_status(missing_ffmpeg)
         self.assertEqual(
             self.window.overall_status_label.cget("text"),
-            "FFmpeg unavailable — see Diagnostics",
+            "FFmpeg unavailable - see Diagnostics",
         )
 
         # Multiple broken/missing tools
@@ -379,7 +402,7 @@ class TestAppStateAndUX(unittest.TestCase):
         )
         text, is_error = app.format_tools_status(broken_multi)
         self.assertTrue(is_error)
-        self.assertEqual(text, "yt-dlp, FFmpeg unavailable — see Diagnostics")
+        self.assertEqual(text, "yt-dlp, FFmpeg unavailable - see Diagnostics")
 
     def test_finish_resets_progress_bar_cleanly_with_completion_text(self) -> None:
         self.window._set_progress_visible(True)
@@ -535,6 +558,260 @@ class TestAppStateAndUX(unittest.TestCase):
             # Ensure list2cmdline does NOT wrap /select, in quotes
             cmdline = subprocess.list2cmdline(cmd)
             self.assertIn('/select, "', cmdline)
+
+    def test_empty_and_disabled_states_and_scrollbar_hidden(self) -> None:
+        # Empty input & empty queue: Clear, Apply Trim, Clear Completed, Clear All, Convert all disabled
+        self.assertEqual(self.window.clear_input_btn.cget("state"), "disabled")
+        self.assertEqual(self.window.apply_trim_btn.cget("state"), "disabled")
+        self.assertEqual(self.window.clear_done_btn.cget("state"), "disabled")
+        self.assertEqual(self.window.clear_all_btn.cget("state"), "disabled")
+        self.assertEqual(self.window.convert_btn.cget("state"), "disabled")
+        self.assertEqual(self.window.convert_btn.cget("text_color_disabled"), app.TEXT_DISABLED)
+        self.assertIs(self.window.convert_btn.cget("image"), self.window.icons.waveform_disabled)
+
+        # Scrollbar hidden when empty
+        self.window._update_queue_scrollbar()
+        self.assertFalse(bool(self.window.queue_scroll._scrollbar.grid_info()))
+
+        # Typing/pasting enables Clear button
+        self.window._hide_url_placeholder()
+        self.window.url_textbox.insert("1.0", "https://youtu.be/abc12345")
+        self.window._sync_url_input_controls()
+        self.assertEqual(self.window.clear_input_btn.cget("state"), "normal")
+
+        # Toggle switch knob softens when off and brightens when on
+        self.assertEqual(self.window.expand_playlists_cb.cget("button_color"), app.SWITCH_KNOB_OFF)
+        self.window.expand_playlists_var.set(True)
+        self.assertEqual(self.window.expand_playlists_cb.cget("button_color"), app.SWITCH_KNOB_ON)
+        self.window.expand_playlists_var.set(False)
+        self.assertEqual(self.window.expand_playlists_cb.cget("button_color"), app.SWITCH_KNOB_OFF)
+
+        # Dropdowns use muted chevron subclass
+        self.assertIsInstance(self.window.sr_menu, app.MutedChevronOptionMenu)
+        self.assertIsInstance(self.window.bd_menu, app.MutedChevronOptionMenu)
+
+    def test_completed_track_card_metadata_locked_trim_and_per_track_remove(self) -> None:
+        track = TrackItem(
+            url="https://youtu.be/abc12345",
+            title="Ne-Yo - Sexy Love [Official Video]",
+            channel="NE-YO",
+            duration=244,
+            trim_start="00:25",
+            trim_end="",
+        )
+        self.window._add_track_row(track)
+        self.assertEqual(self.window.apply_trim_btn.cget("state"), "normal")
+        self.assertEqual(self.window.clear_all_btn.cget("state"), "normal")
+        self.assertEqual(self.window.clear_done_btn.cget("state"), "disabled")
+        self.assertEqual(self.window.convert_btn.cget("state"), "normal")
+        self.assertIs(self.window.convert_btn.cget("image"), self.window.icons.waveform_white)
+
+        row = self.window._rows[track.id]
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_file = Path(tmp) / "Ne-Yo - Sexy Love [Official Video] [0-25_to_end].wav"
+            wav_file.write_bytes(b"RIFF" + b"\x00" * (2 * 1024 * 1024))
+            row.update_status("Done", 1.0, wav_file.name, output_path=str(wav_file))
+            self.window._sync_busy_controls()
+
+            # Concise output metadata replaces redundant filename
+            self.assertEqual(row.detail_label.cget("text"), "2.0 MB · WAV")
+            # Trim inputs locked & replaced with read-only summary
+            self.assertEqual(row.start_entry.cget("state"), "disabled")
+            self.assertEqual(row.end_entry.cget("state"), "disabled")
+            self.assertFalse(bool(row.trim_edit_frame.grid_info()))
+            self.assertEqual(row.trim_readonly_label.cget("text"), "Trim: 00:25 - End")
+            # Show File AND per-track Remove button both available; Clear Completed now enabled
+            self.assertTrue(bool(row.show_file_btn.grid_info()))
+            self.assertTrue(bool(row.remove_btn.grid_info()))
+            self.assertEqual(self.window.clear_done_btn.cget("state"), "normal")
+
+            # Removing individual completed track works cleanly
+            self.window._remove_track(track.id)
+            self.assertEqual(len(self.window._rows), 0)
+            self.assertEqual(self.window.clear_done_btn.cget("state"), "disabled")
+            self.assertEqual(self.window.clear_all_btn.cget("state"), "disabled")
+
+    def test_theme_switcher_and_conversion_settings_persist_immediately(self) -> None:
+        # Clicking Light in the segmented theme switcher writes "light" immediately
+        self.window.theme_menu._select("Light")
+        self.assertEqual(self.window.theme_menu.get(), "Light")
+        self.assertEqual(app.ctk.get_appearance_mode(), "Light")
+        saved = json.loads(self._settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["theme"], "light")
+
+        # Clicking System writes "system" and immediately resolves OS theme
+        with mock.patch.object(app.AppearanceModeTracker, "detect_appearance_mode", return_value=1):
+            self.window.theme_menu._select("System")
+            self.assertEqual(self.window.theme_menu.get(), "System")
+            self.assertEqual(app.AppearanceModeTracker.appearance_mode_set_by, "system")
+            self.assertEqual(app.ctk.get_appearance_mode(), "Dark")
+        saved = json.loads(self._settings_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["theme"], "system")
+
+        # Changing sample rate, bit depth, and output dir also persists cleanly
+        self.window._on_sample_rate_change("44.1 kHz (CD Quality)")
+        self.window._on_bit_depth_change("16-bit PCM")
+        custom_dir = str(Path(self._tmp_settings.name) / "Exports")
+        self.window.output_dir_var.set(custom_dir)
+        self.window._on_output_dir_commit()
+
+        loaded = load_settings(self._settings_path)
+        self.assertEqual(loaded.theme, "system")
+        self.assertEqual(loaded.sample_rate, "44.1 kHz (CD Quality)")
+        self.assertEqual(loaded.bit_depth, "16-bit PCM")
+        self.assertEqual(loaded.output_dir, custom_dir)
+
+
+class TestSettingsPersistence(unittest.TestCase):
+    def test_missing_file_returns_safe_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "missing" / "settings.json"
+            loaded = load_settings(cfg)
+            self.assertEqual(loaded.theme, DEFAULT_THEME)
+            self.assertEqual(loaded.output_dir, str(get_default_output_dir()))
+            self.assertEqual(loaded.sample_rate, DEFAULT_SAMPLE_RATE)
+            self.assertEqual(loaded.bit_depth, DEFAULT_BIT_DEPTH)
+
+    def test_save_and_load_roundtrip_all_themes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "settings.json"
+            for theme_val, expected_label in (
+                ("dark", "Dark"),
+                ("light", "Light"),
+                ("system", "System"),
+            ):
+                with self.subTest(theme=theme_val):
+                    s = UserSettings(
+                        theme=theme_val,
+                        output_dir=str(Path(tmp) / "wavs"),
+                        sample_rate="96 kHz (Hi-Res)",
+                        bit_depth="32-bit Float",
+                    )
+                    self.assertTrue(save_settings(s, cfg))
+                    loaded = load_settings(cfg)
+                    self.assertEqual(loaded.theme, theme_val)
+                    self.assertEqual(theme_to_ui_label(loaded.theme), expected_label)
+                    self.assertEqual(loaded.output_dir, str(Path(tmp) / "wavs"))
+                    self.assertEqual(loaded.sample_rate, "96 kHz (Hi-Res)")
+                    self.assertEqual(loaded.bit_depth, "32-bit Float")
+
+    def test_corrupted_or_invalid_config_falls_back_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "settings.json"
+
+            # Corrupted JSON
+            cfg.write_text("{not valid json", encoding="utf-8")
+            loaded = load_settings(cfg)
+            self.assertEqual(loaded.theme, DEFAULT_THEME)
+
+            # Wrong top-level JSON type
+            cfg.write_text('["not", "a", "dict"]', encoding="utf-8")
+            loaded = load_settings(cfg)
+            self.assertEqual(loaded.theme, DEFAULT_THEME)
+
+            # Invalid field values
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "theme": "neon-rainbow",
+                        "output_dir": "   ",
+                        "sample_rate": "999 kHz",
+                        "bit_depth": "8-bit",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = load_settings(cfg)
+            self.assertEqual(loaded.theme, DEFAULT_THEME)
+            self.assertEqual(loaded.output_dir, str(get_default_output_dir()))
+            self.assertEqual(loaded.sample_rate, DEFAULT_SAMPLE_RATE)
+            self.assertEqual(loaded.bit_depth, DEFAULT_BIT_DEPTH)
+            self.assertEqual(normalize_theme("  LIGHT "), "light")
+
+    def test_restart_restores_light_and_system_before_window_creation(self) -> None:
+        probe_script = (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "from unittest import mock\n"
+            "import customtkinter as ctk\n"
+            "import app\n"
+            "cfg_path = Path(sys.argv[1])\n"
+            "fake_os_mode = int(sys.argv[2])\n"
+            "order = []\n"
+            "orig_apply = app.apply_theme_mode\n"
+            "orig_ctk_init = ctk.CTk.__init__\n"
+            "def track_apply(t):\n"
+            "    order.append(('apply', t))\n"
+            "    return orig_apply(t)\n"
+            "def track_init(self, *a, **kw):\n"
+            "    order.append(('ctk_init', ctk.get_appearance_mode(), app.AppearanceModeTracker.appearance_mode_set_by))\n"
+            "    return orig_ctk_init(self, *a, **kw)\n"
+            "with (\n"
+            "    mock.patch.object(app, 'apply_theme_mode', side_effect=track_apply),\n"
+            "    mock.patch.object(ctk.CTk, '__init__', track_init),\n"
+            "    mock.patch.object(app.YouTubeToWavApp, '_check_tools_status', lambda _s: None),\n"
+            "    mock.patch.object(app.AppearanceModeTracker, 'detect_appearance_mode', return_value=fake_os_mode),\n"
+            "):\n"
+            "    win = app.YouTubeToWavApp(settings_path=cfg_path)\n"
+            "    win.withdraw()\n"
+            "    res = {\n"
+            "        'order': order,\n"
+            "        'pill': win.theme_menu.get(),\n"
+            "        'mode': ctk.get_appearance_mode(),\n"
+            "        'set_by': app.AppearanceModeTracker.appearance_mode_set_by,\n"
+            "        'sample_rate': win.sample_rate_var.get(),\n"
+            "        'bit_depth': win.bit_depth_var.get(),\n"
+            "        'output_dir': win.output_dir_var.get(),\n"
+            "    }\n"
+            "    win.destroy()\n"
+            "print(json.dumps(res))\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "settings.json"
+            custom_out = str(Path(tmp) / "MyWavs")
+
+            # Case 1: Saved Light mode + custom preferences restored before CTk.__init__
+            save_settings(
+                UserSettings(
+                    theme="light",
+                    output_dir=custom_out,
+                    sample_rate="96 kHz (Hi-Res)",
+                    bit_depth="32-bit Float",
+                ),
+                cfg,
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", probe_script, str(cfg), "1"],
+                cwd=str(Path(__file__).resolve().parent.parent),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            res = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertEqual(res["order"][0], ["apply", "light"])
+            self.assertEqual(res["order"][1][0], "ctk_init")
+            self.assertEqual(res["order"][1][1], "Light")
+            self.assertEqual(res["pill"], "Light")
+            self.assertEqual(res["mode"], "Light")
+            self.assertEqual(res["sample_rate"], "96 kHz (Hi-Res)")
+            self.assertEqual(res["bit_depth"], "32-bit Float")
+            self.assertEqual(res["output_dir"], custom_out)
+
+            # Case 2: Saved System mode resolves live OS theme (Light=0) before CTk.__init__
+            save_settings(UserSettings(theme="system", output_dir=custom_out), cfg)
+            proc = subprocess.run(
+                [sys.executable, "-c", probe_script, str(cfg), "0"],
+                cwd=str(Path(__file__).resolve().parent.parent),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            res = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertEqual(res["order"][0], ["apply", "system"])
+            self.assertEqual(res["order"][1], ["ctk_init", "Light", "system"])
+            self.assertEqual(res["pill"], "System")
+            self.assertEqual(res["mode"], "Light")
+            self.assertEqual(res["set_by"], "system")
 
 
 class TestFFmpegTranscode(unittest.TestCase):

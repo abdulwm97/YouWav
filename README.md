@@ -1,4 +1,4 @@
-# YouWav — YouTube to WAV Converter
+# YouWav - YouTube to WAV Converter
 
 A native Windows desktop app built with Python, CustomTkinter, and self-contained, SHA-256-verified bundled binaries (`yt-dlp.exe`, `deno.exe`, and LGPL `ffmpeg.exe`).
 
@@ -6,7 +6,7 @@ A native Windows desktop app built with Python, CustomTkinter, and self-containe
 - **Audio Settings**: Choose sample rate (`44.1 kHz`, `48 kHz`, `96 kHz`) and bit depth (`16-bit PCM`, `24-bit PCM`, `32-bit Float`) for stereo WAV output.
 - **Batch & Playlist Support**: Paste a single YouTube video, a playlist link, or multiple URLs (one per line) and convert the entire queue.
 - **Precise Start/End Trimming**: Set default trim timestamps (`SS`, `MM:SS`, or `HH:MM:SS`) or edit start/end times per track directly in the queue.
-- **Self-Contained `bin/` Binaries**: Runs pinned `bin/yt-dlp.exe`, `bin/deno.exe`, and `bin/ffmpeg.exe` via explicit file paths—no global PATH setup, Node.js, or FFmpeg installation required.
+- **Self-Contained `bin/` Binaries**: Runs pinned `bin/yt-dlp.exe`, `bin/deno.exe`, and `bin/ffmpeg.exe` via explicit file paths, with no global PATH setup, Node.js, or FFmpeg installation required.
 - **Diagnostics & In-App `yt-dlp` Self-Update**: Installs per-user into `%LocalAppData%\Programs\YouWav` so you can click **Diagnostics / About → Check / Update yt-dlp** (`--ignore-config --update-to yt-dlp/yt-dlp@stable`) anytime without admin prompts.
 
 ## Configurable Safety Limits
@@ -51,9 +51,9 @@ Run tests:
    .\.venv\Scripts\python.exe scripts\build.py --zip --installer
    ```
    Output files:
-   - `dist\YouWav\` — `--onedir` desktop bundle with `bin\{yt-dlp.exe,deno.exe,ffmpeg.exe}`
-   - `dist\YouWav-<version>-win64-portable.zip` — Portable archive
-   - `dist\installer\YouWav-Setup-<version>.exe` — Per-user Windows installer (`%LocalAppData%\Programs\YouWav`)
+   - `dist\YouWav\` - `--onedir` desktop bundle with `bin\{yt-dlp.exe,deno.exe,ffmpeg.exe}`
+   - `dist\YouWav-<version>-win64-portable.zip` - Portable archive
+   - `dist\installer\YouWav-Setup-<version>.exe` - Per-user Windows installer (`%LocalAppData%\Programs\YouWav`)
 
 ### Optional Code Signing & SmartScreen Verification
 Unsigned open-source installers trigger Windows SmartScreen warnings (*More info → Run anyway*). Every GitHub Release includes `SHA256SUMS.txt` so users can verify downloads:

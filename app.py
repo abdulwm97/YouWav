@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox
 from typing import Callable, Optional
 
 import customtkinter as ctk
+from customtkinter.windows.widgets.appearance_mode import AppearanceModeTracker
 
 from converter import (
     BIT_DEPTHS,
@@ -36,6 +37,14 @@ from converter import (
     update_yt_dlp,
     validate_trim_range,
 )
+from settings import (
+    UserSettings,
+    get_settings_path,
+    load_settings,
+    normalize_theme,
+    save_settings,
+    theme_to_ui_label,
+)
 from ui_icons import IconSet
 from version import APP_DESCRIPTION, APP_DISPLAY_NAME, APP_NAME, APP_VERSION
 
@@ -56,9 +65,14 @@ PRIMARY_RED_HOVER = ("#D32F2F", "#EF4444")
 TEXT_PRIMARY = ("#1F2328", "#F0F6FC")
 TEXT_LABEL = ("#32383F", "#C9D1D9")
 TEXT_MUTED = ("#6E7781", "#8B949E")
+TEXT_DISABLED = ("#6E7781", "#6E7681")
+TEXT_GHOST_DISABLED = ("#94A3B8", "#484F58")
 TRACK_BAR_BG = ("#E2E8F0", "#21262D")
 SWITCH_OFF_BG = ("#CBD5E1", "#2D333B")
-SWITCH_BUTTON = ("#FFFFFF", "#C9D1D9")
+SWITCH_KNOB_OFF = ("#94A3B8", "#6E7681")
+SWITCH_KNOB_OFF_HOVER = ("#64748B", "#8B949E")
+SWITCH_KNOB_ON = ("#FFFFFF", "#F0F6FC")
+CHEVRON_COLOR = ("#6E7781", "#8B949E")
 
 STATUS_COLORS = {
     "Queued": ("#6E7781", "#8B949E"),
@@ -163,7 +177,7 @@ def format_tools_status(info: DiagnosticsInfo) -> tuple[str, bool]:
         label for label, tool in tool_display if not tool.exists or not tool.ok
     ]
     if unavailable:
-        return f"{', '.join(unavailable)} unavailable — see Diagnostics", True
+        return f"{', '.join(unavailable)} unavailable - see Diagnostics", True
     return "", False
 
 
@@ -207,6 +221,55 @@ class _Tooltip:
             except tk.TclError:
                 pass
             self._tip = None
+
+
+def format_output_metadata(output_path: Optional[str]) -> str:
+    """Return concise completed-file metadata (e.g. '48.2 MB · WAV') without duplicating title."""
+    if not output_path:
+        return "WAV"
+    try:
+        size = Path(output_path).stat().st_size
+    except OSError:
+        return "WAV"
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MB · WAV"
+    if size >= 1024:
+        return f"{size / 1024:.0f} KB · WAV"
+    if size > 0:
+        return f"{size} B · WAV"
+    return "WAV"
+
+
+def format_trim_summary(start: str, end: str) -> str:
+    """Format a compact read-only trim summary for completed tracks."""
+    s = start.strip()
+    e = end.strip()
+    if not s and not e:
+        return "Full audio"
+    return f"Trim: {s or '0:00'} - {e or 'End'}"
+
+
+class MutedChevronOptionMenu(ctk.CTkOptionMenu):
+    """CTkOptionMenu whose dropdown chevron uses a softer muted color instead of bright white."""
+
+    def __init__(
+        self,
+        *args,
+        arrow_color: tuple[str, str] = CHEVRON_COLOR,
+        **kwargs,
+    ) -> None:
+        self._arrow_color = arrow_color
+        super().__init__(*args, **kwargs)
+
+    def _draw(self, no_color_updates: bool = False) -> None:
+        super()._draw(no_color_updates=no_color_updates)
+        if not no_color_updates:
+            color = (
+                self._text_color_disabled
+                if self._state == tk.DISABLED
+                else self._arrow_color
+            )
+            self._canvas.itemconfig("dropdown_arrow", fill=self._apply_appearance_mode(color))
 
 
 def set_progress_bar(
@@ -323,7 +386,7 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
     def __init__(self, master: YouTubeToWavApp) -> None:
         super().__init__(master)
         self._parent_app = master
-        self.title(f"About & Diagnostics — {APP_NAME}")
+        self.title(f"About & Diagnostics - {APP_NAME}")
         self.geometry("700x560")
         self.minsize(620, 480)
         self.configure(fg_color=WINDOW_BG)
@@ -750,6 +813,7 @@ class TrackRow(ctk.CTkFrame):
         track: TrackItem,
         on_remove: Callable[[str], None],
         on_reveal: Callable[[str], None],
+        icons: Optional[IconSet] = None,
     ) -> None:
         super().__init__(
             master,
@@ -794,18 +858,22 @@ class TrackRow(ctk.CTkFrame):
         )
         self.meta_label.grid(row=1, column=0, sticky="ew")
 
-        trim_frame = ctk.CTkFrame(top_frame, fg_color="transparent")
-        trim_frame.grid(row=0, column=1, sticky="e", padx=(0, 8))
+        # Trim container: editable entries while queued, static read-only label when Done
+        trim_container = ctk.CTkFrame(top_frame, fg_color="transparent")
+        trim_container.grid(row=0, column=1, sticky="e", padx=(0, 8))
+
+        self.trim_edit_frame = ctk.CTkFrame(trim_container, fg_color="transparent")
+        self.trim_edit_frame.grid(row=0, column=0)
 
         ctk.CTkLabel(
-            trim_frame,
+            self.trim_edit_frame,
             text="Trim:",
             font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED,
         ).grid(row=0, column=0, padx=(0, 4))
 
         self.start_entry = ctk.CTkEntry(
-            trim_frame,
+            self.trim_edit_frame,
             width=64,
             height=26,
             corner_radius=6,
@@ -822,14 +890,14 @@ class TrackRow(ctk.CTkFrame):
             self.start_entry.insert(0, track.trim_start)
 
         ctk.CTkLabel(
-            trim_frame,
+            self.trim_edit_frame,
             text="–",
             font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED,
         ).grid(row=0, column=2, padx=3)
 
         self.end_entry = ctk.CTkEntry(
-            trim_frame,
+            self.trim_edit_frame,
             width=64,
             height=26,
             corner_radius=6,
@@ -845,21 +913,53 @@ class TrackRow(ctk.CTkFrame):
         if track.trim_end:
             self.end_entry.insert(0, track.trim_end)
 
-        self.action_btn = ctk.CTkButton(
-            top_frame,
-            text="Remove",
-            width=74,
+        self.trim_readonly_label = ctk.CTkLabel(
+            trim_container,
+            text="",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=TEXT_MUTED,
+            anchor="e",
+        )
+        # Hidden until status == "Done"
+
+        # Action cluster: Show File (when Done) + subtle per-track remove (×) button
+        action_frame = ctk.CTkFrame(top_frame, fg_color="transparent")
+        action_frame.grid(row=0, column=2, sticky="e")
+
+        self.show_file_btn = ctk.CTkButton(
+            action_frame,
+            text="Show File",
+            width=76,
             height=26,
             corner_radius=6,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-            fg_color=BTN_SEC_BG,
-            hover_color=BTN_SEC_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            fg_color=("#DCFCE7", "#143521"),
+            hover_color=("#BBF7D0", "#1B4A2E"),
             border_width=1,
-            border_color=BTN_SEC_BORDER,
-            text_color=TEXT_LABEL,
-            command=self._handle_action,
+            border_color=("#86EFAC", "#2EA043"),
+            text_color=("#14532D", "#3FB950"),
+            command=self._handle_reveal,
         )
-        self.action_btn.grid(row=0, column=2, sticky="e")
+        # Shown only when status == "Done"
+
+        self.remove_btn = ctk.CTkButton(
+            action_frame,
+            text="" if icons else "×",
+            image=icons.close_x if icons else None,
+            width=28,
+            height=26,
+            corner_radius=6,
+            fg_color="transparent",
+            hover_color=("#FEE2E2", "#2C181C"),
+            border_width=0,
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            command=lambda: self._on_remove(self.track.id),
+        )
+        self.remove_btn.grid(row=0, column=1, sticky="e")
+        _Tooltip(self.remove_btn, "Remove from queue")
+        # Back-compat alias
+        self.action_btn = self.show_file_btn
 
         bottom_frame = ctk.CTkFrame(self, fg_color="transparent")
         bottom_frame.grid(row=1, column=0, sticky="ew", padx=12, pady=(2, 10))
@@ -891,22 +991,20 @@ class TrackRow(ctk.CTkFrame):
             font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED,
             anchor="e",
-            width=210,
+            width=160,
         )
         self.detail_label.grid(row=0, column=2, sticky="e")
 
-    def _handle_action(self) -> None:
-        if self.track.status == "Done" and self.track.output_path:
+    def _handle_reveal(self) -> None:
+        if self.track.output_path:
             self._on_reveal(self.track.output_path)
-        else:
-            self._on_remove(self.track.id)
 
     def sync_trim_to_track(self) -> None:
         self.track.trim_start = self.start_entry.get().strip()
         self.track.trim_end = self.end_entry.get().strip()
 
     def set_trim_values(self, start: str, end: str) -> None:
-        if self.start_entry.cget("state") == "disabled":
+        if self.track.status == "Done" or self.start_entry.cget("state") == "disabled":
             return
         self.start_entry.delete(0, "end")
         if start:
@@ -917,13 +1015,16 @@ class TrackRow(ctk.CTkFrame):
         self.sync_trim_to_track()
 
     def set_locked(self, locked: bool) -> None:
+        if self.track.status == "Done":
+            self.start_entry.configure(state="disabled")
+            self.end_entry.configure(state="disabled")
+            self.show_file_btn.configure(state="normal")
+            self.remove_btn.configure(state="disabled" if locked else "normal")
+            return
         state = "disabled" if locked else "normal"
         self.start_entry.configure(state=state)
         self.end_entry.configure(state=state)
-        if locked and self.track.status != "Done":
-            self.action_btn.configure(state="disabled")
-        else:
-            self.action_btn.configure(state="normal")
+        self.remove_btn.configure(state=state)
 
     def update_status(
         self,
@@ -934,55 +1035,86 @@ class TrackRow(ctk.CTkFrame):
     ) -> None:
         self.track.status = status
         self.track.progress = progress
-        self.track.detail = detail
         if output_path is not None:
             self.track.output_path = output_path
 
         color = STATUS_COLORS.get(status, STATUS_COLORS["Queued"])
         self.status_label.configure(text=status, text_color=color)
-        display_detail = detail if len(detail) <= 40 else f"{detail[:37]}..."
-        self.detail_label.configure(
-            text=display_detail or status,
-            text_color=ERROR_STATUS_COLOR if status == "Error" else TEXT_MUTED,
-        )
 
         if status == "Done":
+            self.sync_trim_to_track()
+            meta_text = format_output_metadata(self.track.output_path)
+            self.track.detail = meta_text
+            self.detail_label.configure(text=meta_text, text_color=TEXT_MUTED)
             set_progress_bar(self.progress_bar, 1.0, active_color=DONE_PROGRESS_COLOR)
-            self.action_btn.configure(
-                text="Show File",
-                state="normal",
-                fg_color=("#DCFCE7", "#143521"),
-                hover_color=("#BBF7D0", "#1B4A2E"),
-                border_color=("#86EFAC", "#2EA043"),
-                text_color=("#14532D", "#3FB950"),
-            )
+
+            # Lock & replace trim entries with read-only summary
             self.start_entry.configure(state="disabled")
             self.end_entry.configure(state="disabled")
+            self.trim_edit_frame.grid_remove()
+            self.trim_readonly_label.configure(
+                text=format_trim_summary(self.track.trim_start, self.track.trim_end)
+            )
+            self.trim_readonly_label.grid(row=0, column=0, sticky="e")
+
+            # Show green Show File pill alongside the subtle remove button
+            self.show_file_btn.grid(row=0, column=0, padx=(0, 6))
         elif status == "Error":
+            self.track.detail = detail
+            display_detail = detail if len(detail) <= 38 else f"{detail[:35]}..."
+            self.detail_label.configure(
+                text=display_detail or status,
+                text_color=ERROR_STATUS_COLOR,
+            )
             set_progress_bar(self.progress_bar, 0.0, active_color=ERROR_PROGRESS_COLOR)
-            self.action_btn.configure(text="Remove", state="normal")
+            self.show_file_btn.grid_remove()
         elif status == "Cancelled":
+            self.track.detail = detail
+            self.detail_label.configure(text=detail or status, text_color=TEXT_MUTED)
             set_progress_bar(self.progress_bar, 0.0)
-            self.action_btn.configure(text="Remove", state="normal")
+            self.show_file_btn.grid_remove()
         else:
+            self.track.detail = detail
+            display_detail = detail if len(detail) <= 38 else f"{detail[:35]}..."
+            self.detail_label.configure(
+                text=display_detail or status,
+                text_color=TEXT_MUTED,
+            )
             set_progress_bar(self.progress_bar, progress, active_color=ACTIVE_PROGRESS_COLOR)
+            self.show_file_btn.grid_remove()
+
+
+def apply_theme_mode(theme: str) -> str:
+    """Apply 'dark', 'light', or 'system' appearance mode immediately."""
+    normalized = normalize_theme(theme)
+    ctk.set_appearance_mode(theme_to_ui_label(normalized))
+    if normalized == "system":
+        AppearanceModeTracker.init_appearance_mode()
+    return normalized
 
 
 class YouTubeToWavApp(ctk.CTk):
     """Main desktop application window."""
 
-    def __init__(self) -> None:
+    def __init__(self, settings_path: Optional[Path] = None) -> None:
         harden_windows_dll_search_order()
         _set_windows_app_user_model_id()
-        super().__init__()
 
-        ctk.set_appearance_mode("Dark")
+        self._settings_path: Path = (
+            settings_path if settings_path is not None else get_settings_path()
+        )
+        self._settings: UserSettings = load_settings(self._settings_path)
+
+        # Apply saved theme BEFORE creating the native window so title bar and
+        # background render directly in the restored theme with no visual flash.
         ctk.set_default_color_theme("dark-blue")
+        self._settings.theme = apply_theme_mode(self._settings.theme)
+
+        super().__init__(fg_color=WINDOW_BG)
 
         self.title(APP_DISPLAY_NAME)
         self.geometry("980x780")
         self.minsize(860, 660)
-        self.configure(fg_color=WINDOW_BG)
 
         self.icons = IconSet()
 
@@ -995,11 +1127,12 @@ class YouTubeToWavApp(ctk.CTk):
         self._tools_error_text: Optional[str] = None
         self._url_placeholder_active = False
 
-        default_out = get_default_output_dir()
-        self.output_dir_var = tk.StringVar(value=str(default_out))
+        self.output_dir_var = tk.StringVar(
+            value=self._settings.output_dir or str(get_default_output_dir())
+        )
         self.expand_playlists_var = tk.BooleanVar(value=False)
-        self.sample_rate_var = tk.StringVar(value=next(iter(SAMPLE_RATES.keys())))
-        self.bit_depth_var = tk.StringVar(value="16-bit PCM")
+        self.sample_rate_var = tk.StringVar(value=self._settings.sample_rate)
+        self.bit_depth_var = tk.StringVar(value=self._settings.bit_depth)
 
         self._apply_window_icon()
         self.after(250, self._apply_window_icon)
@@ -1071,7 +1204,7 @@ class YouTubeToWavApp(ctk.CTk):
             icons=self.icons,
             command=self._change_theme,
         )
-        self.theme_menu.set("Dark")
+        self.theme_menu.set(theme_to_ui_label(self._settings.theme))
         self.theme_menu.grid(row=0, column=1)
 
         # 2. Card 1: Paste YouTube links
@@ -1124,12 +1257,14 @@ class YouTubeToWavApp(ctk.CTk):
             switch_height=20,
             fg_color=SWITCH_OFF_BG,
             progress_color=PRIMARY_RED,
-            button_color=SWITCH_BUTTON,
-            button_hover_color=("#FFFFFF", "#F0F6FC"),
+            button_color=SWITCH_KNOB_OFF,
+            button_hover_color=SWITCH_KNOB_OFF_HOVER,
             border_width=1,
             border_color=INPUT_BORDER,
+            command=self._sync_expand_switch_style,
         )
         self.expand_playlists_cb.grid(row=0, column=1)
+        self.expand_playlists_var.trace_add("write", lambda *_a: self._sync_expand_switch_style())
 
         self.url_textbox = ctk.CTkTextbox(
             url_card,
@@ -1146,6 +1281,7 @@ class YouTubeToWavApp(ctk.CTk):
         self.url_textbox.bind("<Control-Return>", lambda _e: self._on_add_urls())
         self.url_textbox.bind("<FocusIn>", self._on_url_focus_in)
         self.url_textbox.bind("<FocusOut>", self._on_url_focus_out)
+        self.url_textbox.bind("<KeyRelease>", lambda _e: self._sync_url_input_controls())
         self._show_url_placeholder()
 
         url_actions = ctk.CTkFrame(url_card, fg_color="transparent")
@@ -1173,7 +1309,7 @@ class YouTubeToWavApp(ctk.CTk):
         self.clear_input_btn = ctk.CTkButton(
             url_actions,
             text="Clear",
-            image=self.icons.trash,
+            image=self.icons.trash_muted,
             compound="left",
             width=84,
             height=34,
@@ -1183,7 +1319,9 @@ class YouTubeToWavApp(ctk.CTk):
             border_width=1,
             border_color=BTN_SEC_BORDER,
             text_color=TEXT_PRIMARY,
+            text_color_disabled=TEXT_DISABLED,
             font=ctk.CTkFont(family="Segoe UI", size=12),
+            state="disabled",
             command=self._clear_url_input,
         )
         self.clear_input_btn.grid(row=0, column=1)
@@ -1271,7 +1409,7 @@ class YouTubeToWavApp(ctk.CTk):
             image=self.icons.waveform_muted,
         ).grid(row=0, column=0, padx=(10, 4), pady=4)
 
-        self.sr_menu = ctk.CTkOptionMenu(
+        self.sr_menu = MutedChevronOptionMenu(
             sr_shell,
             values=list(SAMPLE_RATES.keys()),
             variable=self.sample_rate_var,
@@ -1284,7 +1422,9 @@ class YouTubeToWavApp(ctk.CTk):
             dropdown_hover_color=BTN_SEC_HOVER,
             dropdown_text_color=TEXT_PRIMARY,
             text_color=TEXT_PRIMARY,
+            arrow_color=CHEVRON_COLOR,
             font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=self._on_sample_rate_change,
         )
         self.sr_menu.grid(row=0, column=1, sticky="ew", padx=(0, 2), pady=2)
 
@@ -1312,7 +1452,7 @@ class YouTubeToWavApp(ctk.CTk):
         bd_shell.grid(row=1, column=0, sticky="ew")
         bd_shell.grid_columnconfigure(0, weight=1)
 
-        self.bd_menu = ctk.CTkOptionMenu(
+        self.bd_menu = MutedChevronOptionMenu(
             bd_shell,
             values=list(BIT_DEPTHS.keys()),
             variable=self.bit_depth_var,
@@ -1325,7 +1465,9 @@ class YouTubeToWavApp(ctk.CTk):
             dropdown_hover_color=BTN_SEC_HOVER,
             dropdown_text_color=TEXT_PRIMARY,
             text_color=TEXT_PRIMARY,
+            arrow_color=CHEVRON_COLOR,
             font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=self._on_bit_depth_change,
         )
         self.bd_menu.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
 
@@ -1445,6 +1587,8 @@ class YouTubeToWavApp(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=12),
         )
         self.output_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=2)
+        self.output_entry.bind("<FocusOut>", lambda _e: self._on_output_dir_commit())
+        self.output_entry.bind("<Return>", lambda _e: self._on_output_dir_commit())
 
         self.browse_btn = ctk.CTkButton(
             out_row,
@@ -1533,6 +1677,7 @@ class YouTubeToWavApp(ctk.CTk):
             fg_color="transparent",
             hover_color=BTN_SEC_HOVER,
             text_color=TEXT_MUTED,
+            text_color_disabled=TEXT_GHOST_DISABLED,
             font=ctk.CTkFont(family="Segoe UI", size=11),
             command=self._apply_default_trim_to_queue,
         )
@@ -1548,6 +1693,7 @@ class YouTubeToWavApp(ctk.CTk):
             fg_color="transparent",
             hover_color=BTN_SEC_HOVER,
             text_color=TEXT_MUTED,
+            text_color_disabled=TEXT_GHOST_DISABLED,
             font=ctk.CTkFont(family="Segoe UI", size=11),
             command=self._clear_completed,
         )
@@ -1562,6 +1708,7 @@ class YouTubeToWavApp(ctk.CTk):
             fg_color="transparent",
             hover_color=("#FEE2E2", "#2C181C"),
             text_color=TEXT_MUTED,
+            text_color_disabled=TEXT_GHOST_DISABLED,
             font=ctk.CTkFont(family="Segoe UI", size=11),
             command=self._clear_all,
         )
@@ -1576,6 +1723,13 @@ class YouTubeToWavApp(ctk.CTk):
         )
         self.queue_scroll.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
         self.queue_scroll.grid_columnconfigure(0, weight=1)
+        self.queue_scroll._parent_canvas.bind(
+            "<Configure>", lambda _e: self._schedule_scrollbar_check(), add="+"
+        )
+        self.queue_scroll.bind(
+            "<Configure>", lambda _e: self._schedule_scrollbar_check(), add="+"
+        )
+        self.queue_scroll._scrollbar.grid_remove()
 
         # Centered empty state matching mockup
         self.empty_label = ctk.CTkFrame(self.queue_scroll, fg_color="transparent")
@@ -1648,6 +1802,7 @@ class YouTubeToWavApp(ctk.CTk):
             border_width=1,
             border_color=BTN_SEC_BORDER,
             text_color=TEXT_PRIMARY,
+            text_color_disabled=TEXT_DISABLED,
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             state="disabled",
             command=self._on_cancel,
@@ -1657,32 +1812,88 @@ class YouTubeToWavApp(ctk.CTk):
         self.convert_btn = ctk.CTkButton(
             footer,
             text="Convert Queue to WAV",
-            image=self.icons.waveform_white,
+            image=self.icons.waveform_disabled,
             compound="left",
             width=196,
             height=38,
             corner_radius=8,
-            fg_color=PRIMARY_RED,
+            fg_color=("#E2E8F0", "#21262D"),
             hover_color=PRIMARY_RED_HOVER,
-            text_color="#FFFFFF",
+            border_width=1,
+            border_color=("#CBD5E1", "#30363D"),
+            text_color=TEXT_DISABLED,
+            text_color_disabled=TEXT_DISABLED,
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            state="disabled",
             command=self._on_start_conversion,
         )
         self.convert_btn.grid(row=0, column=2)
 
-    # --- URL Textbox Placeholder Helpers ---
+    # --- URL Textbox Placeholder & Scrollbar Helpers ---
+
+    def _has_url_input(self) -> bool:
+        if self._url_placeholder_active:
+            return False
+        return bool(self.url_textbox.get("1.0", "end").strip())
+
+    def _sync_url_input_controls(self) -> None:
+        if not hasattr(self, "clear_input_btn"):
+            return
+        can_clear = (not self._is_fetching) and (not self._is_converting) and self._has_url_input()
+        self.clear_input_btn.configure(
+            state="normal" if can_clear else "disabled",
+            image=self.icons.trash if can_clear else self.icons.trash_muted,
+            text_color=TEXT_PRIMARY if can_clear else TEXT_DISABLED,
+        )
+
+    def _sync_expand_switch_style(self) -> None:
+        if not hasattr(self, "expand_playlists_cb"):
+            return
+        if self.expand_playlists_var.get():
+            self.expand_playlists_cb.configure(
+                button_color=SWITCH_KNOB_ON,
+                button_hover_color=("#FFFFFF", "#FFFFFF"),
+            )
+        else:
+            self.expand_playlists_cb.configure(
+                button_color=SWITCH_KNOB_OFF,
+                button_hover_color=SWITCH_KNOB_OFF_HOVER,
+            )
+
+    def _schedule_scrollbar_check(self) -> None:
+        if self.winfo_exists():
+            self.after_idle(self._update_queue_scrollbar)
+
+    def _update_queue_scrollbar(self) -> None:
+        if not self.winfo_exists() or not hasattr(self, "queue_scroll"):
+            return
+        scrollbar = self.queue_scroll._scrollbar
+        canvas = self.queue_scroll._parent_canvas
+        if not self._row_order:
+            scrollbar.grid_remove()
+            canvas.yview_moveto(0.0)
+            return
+        canvas.update_idletasks()
+        top, bottom = canvas.yview()
+        if top <= 0.0 and bottom >= 1.0:
+            scrollbar.grid_remove()
+            canvas.yview_moveto(0.0)
+        else:
+            scrollbar.grid()
 
     def _show_url_placeholder(self) -> None:
         self.url_textbox.delete("1.0", "end")
         self.url_textbox.insert("1.0", URL_PLACEHOLDER)
         self.url_textbox.configure(text_color=TEXT_MUTED)
         self._url_placeholder_active = True
+        self._sync_url_input_controls()
 
     def _hide_url_placeholder(self) -> None:
         if self._url_placeholder_active:
             self.url_textbox.delete("1.0", "end")
             self.url_textbox.configure(text_color=TEXT_PRIMARY)
             self._url_placeholder_active = False
+        self._sync_url_input_controls()
 
     def _on_url_focus_in(self, _event: object = None) -> None:
         self._hide_url_placeholder()
@@ -1690,12 +1901,16 @@ class YouTubeToWavApp(ctk.CTk):
     def _on_url_focus_out(self, _event: object = None) -> None:
         if not self.url_textbox.get("1.0", "end").strip():
             self._show_url_placeholder()
+        else:
+            self._sync_url_input_controls()
 
     def _clear_url_input(self) -> None:
         self._hide_url_placeholder()
         self.url_textbox.delete("1.0", "end")
         if self.focus_get() != self.url_textbox._textbox:
             self._show_url_placeholder()
+        else:
+            self._sync_url_input_controls()
 
     # --- Status & Busy State Helpers ---
 
@@ -1754,30 +1969,62 @@ class YouTubeToWavApp(ctk.CTk):
         else:
             self._update_idle_footer()
 
+    def _done_track_count(self) -> int:
+        return sum(
+            1 for tid in self._row_order if self._rows[tid].track.status == "Done"
+        )
+
     def _sync_busy_controls(self) -> None:
         busy = self._is_fetching or self._is_converting
         idle_state = "disabled" if busy else "normal"
-        can_convert = (not busy) and (self._pending_track_count() > 0)
+        total_tracks = len(self._row_order)
+        pending_tracks = self._pending_track_count()
+        done_tracks = self._done_track_count()
+        can_convert = (not busy) and (pending_tracks > 0)
+
         self.add_btn.configure(
             state=idle_state,
             text="Fetching..." if self._is_fetching else "Add to Queue",
         )
-        self.convert_btn.configure(
-            state="normal" if can_convert else "disabled",
-            text="Converting..." if self._is_converting else "Convert Queue to WAV",
-            fg_color=PRIMARY_RED if (can_convert or self._is_converting) else ("#E2E8F0", "#2A2F38"),
-            text_color="#FFFFFF" if (can_convert or self._is_converting) else TEXT_MUTED,
+        if can_convert or self._is_converting:
+            self.convert_btn.configure(
+                state="normal" if can_convert else "disabled",
+                text="Converting..." if self._is_converting else "Convert Queue to WAV",
+                fg_color=PRIMARY_RED,
+                border_width=0,
+                text_color="#FFFFFF",
+                text_color_disabled="#FFFFFF",
+                image=self.icons.waveform_white,
+            )
+        else:
+            self.convert_btn.configure(
+                state="disabled",
+                text="Convert Queue to WAV",
+                fg_color=("#E2E8F0", "#21262D"),
+                border_width=1,
+                border_color=("#CBD5E1", "#30363D"),
+                text_color=TEXT_DISABLED,
+                text_color_disabled=TEXT_DISABLED,
+                image=self.icons.waveform_disabled,
+            )
+
+        self.apply_trim_btn.configure(
+            state="normal" if (not busy and pending_tracks > 0) else "disabled"
         )
-        self.clear_all_btn.configure(state=idle_state)
-        self.clear_done_btn.configure(state=idle_state)
+        self.clear_done_btn.configure(
+            state="normal" if (not busy and done_tracks > 0) else "disabled"
+        )
+        self.clear_all_btn.configure(
+            state="normal" if (not busy and total_tracks > 0) else "disabled"
+        )
         self.expand_playlists_cb.configure(state=idle_state)
+        self._sync_url_input_controls()
 
         conv_state = "disabled" if self._is_converting else "normal"
         self.sr_menu.configure(state=conv_state)
         self.bd_menu.configure(state=conv_state)
         self.output_entry.configure(state=conv_state)
         self.browse_btn.configure(state=conv_state)
-        self.apply_trim_btn.configure(state=conv_state)
 
         for row in self._rows.values():
             row.set_locked(self._is_converting)
@@ -1811,8 +2058,29 @@ class YouTubeToWavApp(ctk.CTk):
             return
         self._about_dialog = AboutDiagnosticsDialog(self)
 
+    def _persist_settings(self) -> None:
+        save_settings(self._settings, self._settings_path)
+
     def _change_theme(self, mode: str) -> None:
-        ctk.set_appearance_mode(mode)
+        normalized = apply_theme_mode(mode)
+        self._settings.theme = normalized
+        self._persist_settings()
+
+    def _on_sample_rate_change(self, value: str) -> None:
+        if value in SAMPLE_RATES:
+            self._settings.sample_rate = value
+            self._persist_settings()
+
+    def _on_bit_depth_change(self, value: str) -> None:
+        if value in BIT_DEPTHS:
+            self._settings.bit_depth = value
+            self._persist_settings()
+
+    def _on_output_dir_commit(self) -> None:
+        raw = self.output_dir_var.get().strip()
+        if raw and raw != self._settings.output_dir:
+            self._settings.output_dir = raw
+            self._persist_settings()
 
     def _paste_clipboard(self) -> None:
         try:
@@ -1827,6 +2095,7 @@ class YouTubeToWavApp(ctk.CTk):
             else:
                 self.url_textbox.delete("1.0", "end")
                 self.url_textbox.insert("1.0", clip.strip())
+            self._sync_url_input_controls()
 
     def _browse_output_folder(self) -> None:
         initial = self.output_dir_var.get().strip() or str(get_default_output_dir())
@@ -1836,6 +2105,7 @@ class YouTubeToWavApp(ctk.CTk):
         )
         if chosen:
             self.output_dir_var.set(chosen)
+            self._on_output_dir_commit()
 
     def _open_output_folder(self) -> None:
         raw_dir = self.output_dir_var.get().strip() or str(get_default_output_dir())
@@ -1979,6 +2249,7 @@ class YouTubeToWavApp(ctk.CTk):
             track=track,
             on_remove=self._remove_track,
             on_reveal=self._reveal_file,
+            icons=self.icons,
         )
         self._rows[track.id] = row
         self._row_order.append(track.id)
@@ -2034,6 +2305,7 @@ class YouTubeToWavApp(ctk.CTk):
         )
         if count == 0:
             self.empty_label.grid(row=0, column=0, pady=(20, 12))
+        self._schedule_scrollbar_check()
 
     def _get_audio_settings(self) -> AudioSettings:
         return AudioSettings(
@@ -2216,7 +2488,7 @@ class YouTubeToWavApp(ctk.CTk):
 
         if self._cancel_event.is_set():
             if completed > 0:
-                msg = f"Cancelled — saved {completed} of {total} WAV {'file' if completed == 1 else 'files'}."
+                msg = f"Cancelled - saved {completed} of {total} WAV {'file' if completed == 1 else 'files'}."
             else:
                 msg = "Cancelled."
             self._set_status(msg, color=TEXT_MUTED, dot="idle")
@@ -2242,7 +2514,7 @@ class YouTubeToWavApp(ctk.CTk):
             reason = last_error or "One or more tracks failed."
             short_reason = reason if len(reason) <= 80 else f"{reason[:77]}..."
             self._set_status(
-                f"Finished with {failed} error(s) — saved {completed} of {total} ({short_reason})",
+                f"Finished with {failed} error(s) - saved {completed} of {total} ({short_reason})",
                 color=ERROR_STATUS_COLOR,
                 dot="error",
             )
@@ -2275,6 +2547,7 @@ class YouTubeToWavApp(ctk.CTk):
             ):
                 return
             self._cancel_event.set()
+        self._on_output_dir_commit()
         self.destroy()
 
 

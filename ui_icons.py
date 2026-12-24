@@ -253,6 +253,13 @@ def _draw_dot(d: ImageDraw.ImageDraw, w: int, h: int, color: str) -> None:
     d.ellipse([pad, pad, w - pad, h - pad], fill=color)
 
 
+def _draw_close_x(d: ImageDraw.ImageDraw, w: int, h: int, color: str) -> None:
+    lw = max(2, int(w * 0.11))
+    pad = w * 0.24
+    d.line([(pad, pad), (w - pad, h - pad)], fill=color, width=lw)
+    d.line([(w - pad, pad), (pad, h - pad)], fill=color, width=lw)
+
+
 def render_app_logo_pil(size: int) -> Image.Image:
     """Render the coral-red YouWav waveform logo as a crisp supersampled RGBA PIL Image."""
     sw = size * SS
@@ -286,12 +293,21 @@ class IconSet:
         self.trash = _render_pair(
             (14, 14), _draw_trash, light_color="#424A53", dark_color="#C9D1D9"
         )
+        self.trash_muted = _render_pair(
+            (14, 14), _draw_trash, light_color="#94A3B8", dark_color="#484F58"
+        )
+        self.close_x = _render_pair(
+            (13, 13), _draw_close_x, light_color="#6E7781", dark_color="#8B949E"
+        )
         self.plus_white = _render_single((13, 13), _draw_plus, "#FFFFFF")
         self.gear = _render_pair((15, 15), _draw_gear, light_color="#57606A", dark_color="#8B949E")
         self.waveform_muted = _render_pair(
             (15, 15), _draw_waveform, light_color="#57606A", dark_color="#8B949E"
         )
         self.waveform_white = _render_single((15, 15), _draw_waveform, "#FFFFFF")
+        self.waveform_disabled = _render_pair(
+            (15, 15), _draw_waveform, light_color="#6E7781", dark_color="#6E7681"
+        )
         self.clock = _render_pair(
             (14, 14), _draw_clock, light_color="#57606A", dark_color="#8B949E"
         )

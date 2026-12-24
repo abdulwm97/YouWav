@@ -6,7 +6,7 @@
 #endif
 
 #define MyAppName "YouWav"
-#define MyAppDisplayName "YouWav — YouTube to WAV"
+#define MyAppDisplayName "YouWav - YouTube to WAV"
 #define MyAppPublisher "YouWav Contributors"
 #define MyAppExeName "YouWav.exe"
 
