@@ -35,7 +35,8 @@ jobs:
 
       - name: Install hash-verified build and test dependencies
         shell: pwsh
-        run: pip install --require-hashes --only-binary=:all: -r requirements-build.lock
+        run: |
+          pip install --require-hashes --only-binary=:all: -r requirements-build.lock
 
       - name: Determine and validate release version
         id: meta
@@ -82,7 +83,8 @@ jobs:
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-        run: python scripts/build.py --version $env:RELEASE_VERSION --zip --installer
+        run: |
+          python scripts/build.py --version $env:RELEASE_VERSION --zip --installer
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
