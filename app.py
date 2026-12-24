@@ -85,6 +85,38 @@ def _windows_explorer_exe() -> str:
     return str(candidate)
 
 
+def _reveal_file_windows(path: Path) -> None:
+    """Open Explorer and highlight exact file via Shell API, with safe explorer.exe fallback."""
+    resolved = str(path.resolve())
+    try:
+        ole32 = ctypes.windll.ole32
+        shell32 = ctypes.windll.shell32
+        shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+        shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+        shell32.ILFree.argtypes = [ctypes.c_void_p]
+        shell32.SHOpenFolderAndSelectItems.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+        ]
+        shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+
+        ole32.CoInitialize(None)
+        pidl = shell32.ILCreateFromPathW(resolved)
+        if pidl:
+            try:
+                if shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0) == 0:
+                    return
+            finally:
+                shell32.ILFree(pidl)
+    except Exception:
+        pass
+
+    # Keep "/select," as a separate unquoted arg so Explorer parses paths with spaces properly.
+    subprocess.Popen([_windows_explorer_exe(), "/select,", resolved])
+
+
 def _is_unc_path(raw_path: str) -> bool:
     stripped = raw_path.strip()
     return stripped.startswith("\\\\") or stripped.startswith("//")
@@ -1832,7 +1864,7 @@ class YouTubeToWavApp(ctk.CTk):
             return
         try:
             if sys.platform == "win32":
-                subprocess.Popen([_windows_explorer_exe(), f"/select,{path}"])
+                _reveal_file_windows(path)
             else:
                 subprocess.Popen(["xdg-open", str(path.parent)])
         except OSError as exc:

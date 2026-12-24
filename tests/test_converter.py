@@ -519,6 +519,23 @@ class TestAppStateAndUX(unittest.TestCase):
         finally:
             dlg.destroy()
 
+    def test_reveal_file_windows_fallback_keeps_select_unquoted_for_spaced_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            spaced = Path(tmp) / "Ne-Yo - Sexy Love [Official Video] [0-23_to_end].wav"
+            spaced.write_bytes(b"RIFF" + b"\x00" * 64)
+            with (
+                mock.patch("app.ctypes.windll.shell32.ILCreateFromPathW", return_value=0),
+                mock.patch("app.subprocess.Popen") as popen_mock,
+            ):
+                app._reveal_file_windows(spaced)
+            popen_mock.assert_called_once()
+            cmd = popen_mock.call_args[0][0]
+            self.assertEqual(cmd[1], "/select,")
+            self.assertEqual(cmd[2], str(spaced.resolve()))
+            # Ensure list2cmdline does NOT wrap /select, in quotes
+            cmdline = subprocess.list2cmdline(cmd)
+            self.assertIn('/select, "', cmdline)
+
 
 class TestFFmpegTranscode(unittest.TestCase):
     @classmethod
