@@ -1,0 +1,57 @@
+; Inno Setup 6 script for YouWav (Per-User Windows Installer)
+; Installs to %LocalAppData%\Programs\YouWav so bundled bin\yt-dlp.exe can self-update cleanly.
+
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
+
+#define MyAppName "YouWav"
+#define MyAppDisplayName "YouWav — YouTube to WAV"
+#define MyAppPublisher "YouWav Contributors"
+#define MyAppExeName "YouWav.exe"
+
+[Setup]
+AppId={{7B2F4D9E-3C8A-4E61-9B12-8F5D4A2E7C01}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppDisplayName} {#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+; Strictly per-user install in a user-writable directory (no UAC elevation required)
+PrivilegesRequired=lowest
+DefaultDirName={localappdata}\Programs\{#MyAppName}
+DisableProgramGroupPage=yes
+DefaultGroupName={#MyAppName}
+LicenseFile=..\LICENSE
+OutputDir=..\dist\installer
+OutputBaseFilename={#MyAppName}-Setup-{#MyAppVersion}
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=yes
+RestartApplications=no
+UninstallDisplayIcon={app}\{#MyAppExeName}
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "..\dist\YouWav\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; Remove any yt-dlp self-update backups or temp files created inside the user-writable bin/ folder
+Type: files; Name: "{app}\bin\yt-dlp.exe.old"
+Type: files; Name: "{app}\bin\*.tmp"
+Type: dirifempty; Name: "{app}\bin"
+Type: dirifempty; Name: "{app}"
