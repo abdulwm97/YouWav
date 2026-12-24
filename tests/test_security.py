@@ -373,3 +373,142 @@ def test_read_bundled_doc_enforces_allowlist() -> None:
     assert "MIT License" in converter.read_bundled_doc("LICENSE")
     with pytest.raises(ValueError, match="Unsupported bundled document"):
         converter.read_bundled_doc("../converter.py")
+
+
+# --- Round 2 Security & Performance Hardening ---
+
+
+def test_parse_timestamp_strict_allowlist_rejects_signs_exponents_underscores_and_huge() -> None:
+    for bad in ("+5", "1e2", "00_10", "1e-3:10", "9999999:00", "01:02:03:04", "12:34.5678", "-0:10"):
+        with pytest.raises(ValueError):
+            converter.parse_timestamp(bad)
+    assert converter.parse_timestamp("00:25") == 25.0
+    assert converter.parse_timestamp("1:05:30.5") == 3930.5
+
+
+def test_ffmpeg_command_uses_input_side_seeking_and_resolved_paths(tmp_path: Path) -> None:
+    inp = tmp_path / "-leading_dash_in.webm"
+    out = tmp_path / "-leading_dash_out.wav"
+    cmd = converter.build_ffmpeg_wav_command(
+        ffmpeg_exe="ffmpeg.exe",
+        input_path=inp,
+        output_path=out,
+        settings=converter.AudioSettings(sample_rate=48000, bit_depth="24-bit PCM"),
+        start_sec=120.0,
+        end_sec=150.0,
+    )
+    ss_idx = cmd.index("-ss")
+    i_idx = cmd.index("-i")
+    t_idx = cmd.index("-t")
+    # Fast input-side seek (-ss BEFORE -i) with exact duration (-t 30.000)
+    assert ss_idx < i_idx
+    assert cmd[ss_idx + 1] == "120.000"
+    assert cmd[t_idx + 1] == "30.000"
+    # Resolved paths never start with '-'
+    assert not cmd[i_idx + 1].startswith("-")
+    assert not cmd[-1].startswith("-")
+
+
+def test_output_path_clamps_long_filenames_within_windows_max_path(tmp_path: Path) -> None:
+    nested = tmp_path / ("a" * 35) / ("b" * 35) / ("c" * 35)
+    nested.mkdir(parents=True)
+    huge_title = "Very Long YouTube Video Title " * 20
+    path = converter.unique_output_path(nested, huge_title, ".wav")
+    assert len(str(path.resolve())) <= 255
+    assert path.parent.resolve() == nested.resolve()
+
+
+def test_massive_clipboard_paste_and_oversized_url_bounded() -> None:
+    massive = "\n".join(f"https://www.youtube.com/watch?v=vid{i:08d}" for i in range(10_000))
+    extracted = converter.extract_urls_from_text(massive)
+    assert len(extracted) == converter.MAX_URLS_PER_BATCH
+
+    oversized_url = "https://www.youtube.com/watch?v=" + ("a" * 3000)
+    with pytest.raises(ValueError, match="maximum allowed length"):
+        converter.validate_url(oversized_url)
+
+
+def test_settings_loader_rejects_oversized_and_control_char_configs(tmp_path: Path) -> None:
+    import settings as cfg_mod
+
+    # Oversized JSON (>64 KB) falls back safely
+    big = tmp_path / "big.json"
+    big.write_text('{"theme": "light", "pad": "' + ("x" * 70_000) + '"}', encoding="utf-8")
+    loaded = cfg_mod.load_settings(big)
+    assert loaded.theme == cfg_mod.DEFAULT_THEME
+
+    # Control chars / null byte in output_dir rejected
+    ctrl = tmp_path / "ctrl.json"
+    ctrl.write_text(json.dumps({"theme": "light", "output_dir": "C:\\safe\x00evil"}), encoding="utf-8")
+    loaded_ctrl = cfg_mod.load_settings(ctrl)
+    assert loaded_ctrl.theme == "light"
+    assert "\x00" not in loaded_ctrl.output_dir
+
+
+def test_record_last_tool_error_redacts_home_directory() -> None:
+    home = str(Path.home())
+    entry = converter.record_last_tool_error("yt-dlp", f"Failed opening {home}\\secret.wav")
+    assert home.lower() not in entry.lower()
+    assert "%USERPROFILE%" in entry or "~" in entry
+    converter.clear_last_tool_error()
+
+
+def test_resolve_urls_parallel_preserves_order_and_uses_fast_metadata_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("yt-dlp.exe", "deno.exe", "ffmpeg.exe"):
+        (bin_dir / name).write_bytes(b"stub")
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        url = cmd[-1]
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"webpage_url": url, "title": f"Title {url[-1]}", "duration": 60}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(converter.subprocess, "run", fake_run)
+    urls = [f"https://www.youtube.com/watch?v=order00000{i}" for i in range(4)]
+    tracks, warnings = converter.resolve_urls(urls, expand_playlists=False, bin_dir=bin_dir)
+    assert not warnings
+    assert [t.title for t in tracks] == ["Title 0", "Title 1", "Title 2", "Title 3"]
+    assert all("--extractor-args" in cmd and "youtube:player_skip=js" in cmd for cmd in seen_cmds)
+    assert all("--socket-timeout" in cmd for cmd in seen_cmds)
+
+
+def test_convert_track_uses_strict_audio_only_format_and_workers_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("YOUWAV_MAX_WORKERS", "99")
+    assert converter.ConversionLimits.from_env().max_workers == 4
+    monkeypatch.setenv("YOUWAV_MAX_WORKERS", "1")
+    assert converter.ConversionLimits.from_env().max_workers == 1
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("yt-dlp.exe", "deno.exe", "ffmpeg.exe"):
+        (bin_dir / name).write_bytes(b"stub")
+
+    captured_cmd: list[str] = []
+
+    def fake_stream(cmd: list[str], **_kwargs: object) -> tuple[int, str]:
+        captured_cmd.extend(cmd)
+        return 1, "simulated stop"
+
+    monkeypatch.setattr(converter, "_run_streaming_process", fake_stream)
+    track = converter.TrackItem(url="https://youtu.be/abc12345678", title="Audio Only Test", duration=60)
+    with pytest.raises(RuntimeError, match="simulated stop"):
+        converter.convert_track(track, tmp_path / "out", converter.AudioSettings(), bin_dir=bin_dir)
+
+    fmt_idx = captured_cmd.index("-f")
+    fmt_expr = captured_cmd[fmt_idx + 1]
+    assert all(part.startswith("bestaudio") for part in fmt_expr.split("/"))
+    assert "--concurrent-fragments" in captured_cmd
+    assert "--socket-timeout" in captured_cmd
+

@@ -18,7 +18,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -78,15 +80,26 @@ BUNDLED_DOC_ALLOWLIST: frozenset[str] = frozenset(
 PROGRESS_PREFIX = "YT2WAV_PROG:"
 MAX_STDERR_LINES = 500
 MAX_STDERR_BYTES = 65536
+MAX_URL_LENGTH = 2048
+MAX_URLS_PER_BATCH = 200
+MAX_RAW_URL_TEXT_CHARS = 500_000
+MAX_TRIM_SECONDS = 7 * 86400  # 7 days upper bound
+MIN_PROGRESS_INTERVAL_S = 0.075
+WINDOWS_SAFE_MAX_PATH = 248
+
+_TRIM_ALLOWLIST_RE = re.compile(
+    r"^(?:(?:\d{1,3}:)?\d{1,2}:)?\d{1,5}(?:\.\d{1,3})?$",
+    re.ASCII,
+)
 
 _last_error_lock = threading.Lock()
 _last_tool_error: Optional[str] = None
 
 
 def record_last_tool_error(tool: str, reason: str) -> str:
-    """Store the most recent yt-dlp/ffmpeg failure message for diagnostics."""
+    """Store the most recent yt-dlp/ffmpeg failure message for diagnostics (home-redacted)."""
     global _last_tool_error
-    cleaned = reason.strip() or "Unknown error"
+    cleaned = _redact_user_home(reason.strip() or "Unknown error")
     entry = f"[{tool}] {cleaned}"
     with _last_error_lock:
         _last_tool_error = entry
@@ -146,6 +159,7 @@ class ConversionLimits:
     max_filesize: Optional[str] = "500M"
     allow_live_streams: bool = False
     min_free_disk_headroom_bytes: int = 50 * 1024 * 1024
+    max_workers: int = 2
 
     @classmethod
     def from_env(cls) -> ConversionLimits:
@@ -169,10 +183,17 @@ class ConversionLimits:
             "true",
             "yes",
         )
+
+        workers_raw = os.environ.get("YOUWAV_MAX_WORKERS", "").strip()
+        max_workers = cls.max_workers
+        if workers_raw.isdigit():
+            max_workers = max(1, min(4, int(workers_raw)))
+
         return cls(
             max_playlist_items=max_playlist,
             max_filesize=max_size,
             allow_live_streams=allow_live,
+            max_workers=max_workers,
         )
 
 
@@ -494,16 +515,19 @@ def read_bundled_doc(filename: str) -> str:
 def parse_timestamp(value: str) -> Optional[float]:
     """Parse a timestamp string ('SS', 'MM:SS', 'HH:MM:SS', optional decimals) into seconds.
 
+    Validates against a strict ASCII allowlist regex before parsing.
     Returns None for empty/whitespace-only input. Raises ValueError for invalid formats.
     """
     cleaned = value.strip()
     if not cleaned:
         return None
 
-    parts = cleaned.split(":")
-    if len(parts) > 3:
-        raise ValueError(f"Invalid timestamp '{value}'. Use SS, MM:SS, or HH:MM:SS.")
+    if len(cleaned) > 16 or not _TRIM_ALLOWLIST_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid timestamp '{value}'. Use digits only in SS, MM:SS, or HH:MM:SS format."
+        )
 
+    parts = cleaned.split(":")
     try:
         nums = [float(p) for p in parts]
     except ValueError as exc:
@@ -515,22 +539,25 @@ def parse_timestamp(value: str) -> Optional[float]:
         raise ValueError(f"Timestamp '{value}' must be a finite non-negative number.")
 
     if len(parts) == 1:
-        return nums[0]
-
-    if len(parts) == 2:
+        total = nums[0]
+    elif len(parts) == 2:
         minutes, seconds = nums
         if not minutes.is_integer() or seconds >= 60:
             raise ValueError(
                 f"Invalid timestamp '{value}'. Seconds must be < 60 in MM:SS format."
             )
-        return minutes * 60 + seconds
+        total = minutes * 60 + seconds
+    else:
+        hours, minutes, seconds = nums
+        if not hours.is_integer() or not minutes.is_integer() or minutes >= 60 or seconds >= 60:
+            raise ValueError(
+                f"Invalid timestamp '{value}'. Minutes and seconds must be < 60 in HH:MM:SS format."
+            )
+        total = hours * 3600 + minutes * 60 + seconds
 
-    hours, minutes, seconds = nums
-    if not hours.is_integer() or not minutes.is_integer() or minutes >= 60 or seconds >= 60:
-        raise ValueError(
-            f"Invalid timestamp '{value}'. Minutes and seconds must be < 60 in HH:MM:SS format."
-        )
-    return hours * 3600 + minutes * 60 + seconds
+    if total > MAX_TRIM_SECONDS:
+        raise ValueError(f"Timestamp '{value}' exceeds the maximum allowed trim duration.")
+    return total
 
 
 def validate_trim_range(
@@ -592,10 +619,24 @@ def _verify_path_within_dir(output_dir: Path, target: Path) -> None:
         raise OSError(f"Output path escapes target directory: {target}")
 
 
+def _clamp_stem_for_output_dir(
+    output_dir: Path,
+    stem: str,
+    suffix: str,
+    max_stem: int = 150,
+) -> str:
+    """Clamp filename stem so the full output path stays safely within Windows MAX_PATH."""
+    dir_len = len(str(output_dir.resolve())) + 1  # +1 for path separator
+    # Reserve room for suffix and collision suffix like " (999)"
+    budget = WINDOWS_SAFE_MAX_PATH - dir_len - len(suffix) - 8
+    effective_max = max(16, min(max_stem, budget))
+    return sanitize_filename(stem, max_length=effective_max)
+
+
 def unique_output_path(output_dir: Path, stem: str, suffix: str = ".wav") -> Path:
     """Return a non-colliding file path strictly inside output_dir."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    safe_stem = sanitize_filename(stem)
+    safe_stem = _clamp_stem_for_output_dir(output_dir, stem, suffix)
     candidate = output_dir / f"{safe_stem}{suffix}"
     _verify_path_within_dir(output_dir, candidate)
     if not candidate.exists():
@@ -612,7 +653,7 @@ def unique_output_path(output_dir: Path, stem: str, suffix: str = ".wav") -> Pat
 def reserve_unique_output_path(output_dir: Path, stem: str, suffix: str = ".wav") -> Path:
     """Atomically reserve a unique non-colliding file path in output_dir (O_CREAT|O_EXCL)."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    safe_stem = sanitize_filename(stem)
+    safe_stem = _clamp_stem_for_output_dir(output_dir, stem, suffix)
     counter = 0
     while True:
         name = f"{safe_stem}{suffix}" if counter == 0 else f"{safe_stem} ({counter}){suffix}"
@@ -651,6 +692,8 @@ def validate_url(url: str) -> str:
     cleaned = url.strip()
     if not cleaned:
         raise ValueError("URL cannot be empty.")
+    if len(cleaned) > MAX_URL_LENGTH:
+        raise ValueError(f"URL exceeds maximum allowed length ({MAX_URL_LENGTH} characters).")
     if cleaned.startswith("-"):
         raise ValueError(f"Invalid URL (starts with '-'): {cleaned}")
     if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
@@ -675,18 +718,25 @@ def validate_url(url: str) -> str:
     return cleaned
 
 
-def extract_urls_from_text(raw_text: str) -> list[str]:
-    """Extract cleaned HTTP(S) URLs from multi-line or space-separated text."""
+def extract_urls_from_text(
+    raw_text: str,
+    *,
+    max_urls: int = MAX_URLS_PER_BATCH,
+) -> list[str]:
+    """Extract cleaned HTTP(S) URLs from multi-line or space-separated text (bounded against DoS)."""
+    bounded_text = raw_text[:MAX_RAW_URL_TEXT_CHARS]
     urls: list[str] = []
     seen: set[str] = set()
-    for line in raw_text.splitlines():
+    for line in bounded_text.splitlines():
         for token in line.strip().split():
             token = token.strip()
-            if not token:
+            if not token or len(token) > MAX_URL_LENGTH:
                 continue
             if token.startswith(("http://", "https://")) and token not in seen:
                 seen.add(token)
                 urls.append(token)
+                if len(urls) >= max_urls:
+                    return urls
     return urls
 
 
@@ -707,6 +757,34 @@ def build_yt_dlp_base_args(tools: ToolPaths) -> list[str]:
         "--ffmpeg-location",
         str(ffmpeg_exe),
     ]
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate a subprocess and any child processes cleanly (no orphaned deno/ffmpeg)."""
+    if proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        taskkill = system_root / "System32" / "taskkill.exe"
+        if taskkill.is_file():
+            try:
+                subprocess.run(
+                    [str(taskkill), "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    timeout=5,
+                    creationflags=_subprocess_creationflags(),
+                )
+            except Exception:
+                pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
 def _run_streaming_process(
@@ -744,13 +822,8 @@ def _run_streaming_process(
     def _watch_cancel() -> None:
         assert cancel_event is not None
         while not done_event.is_set():
-            if cancel_event.wait(timeout=0.1):
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+            if cancel_event.wait(timeout=0.05):
+                _terminate_process_tree(proc)
                 break
 
     err_thread = threading.Thread(target=_drain_stderr, daemon=True)
@@ -774,12 +847,7 @@ def _run_streaming_process(
         return return_code, "".join(stderr_chunks)
     finally:
         done_event.set()
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        _terminate_process_tree(proc)
         err_thread.join(timeout=3)
         if cancel_thread is not None:
             cancel_thread.join(timeout=1)
@@ -787,6 +855,124 @@ def _run_streaming_process(
             proc.stdout.close()
         if proc.stderr:
             proc.stderr.close()
+
+
+def _resolve_single_url(
+    raw_url: str,
+    *,
+    base_cmd: list[str],
+    bin_dir: Path,
+    expand_playlists: bool,
+    default_trim_start: str,
+    default_trim_end: str,
+    active_limits: ConversionLimits,
+) -> tuple[list[TrackItem], list[str]]:
+    """Resolve one video or playlist URL into (tracks, warnings)."""
+    tracks: list[TrackItem] = []
+    warnings: list[str] = []
+
+    try:
+        url = validate_url(raw_url)
+    except ValueError as exc:
+        return [], [str(exc)]
+
+    cmd = [
+        *base_cmd,
+        "--dump-single-json",
+        "--no-warnings",
+        "--ignore-errors",
+        "--skip-download",
+        "--socket-timeout",
+        "15",
+        "--no-cache-dir",
+    ]
+    if expand_playlists:
+        cmd.append("--flat-playlist")
+        if active_limits.max_playlist_items is not None:
+            cmd.extend(["--playlist-end", str(active_limits.max_playlist_items)])
+    else:
+        cmd.extend(["--no-playlist", "--extractor-args", "youtube:player_skip=js"])
+    cmd.extend(["--", url])
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(bin_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=90,
+            creationflags=_subprocess_creationflags(),
+        )
+    except Exception as exc:
+        record_last_tool_error("yt-dlp", str(exc))
+        return [], [f"Could not read {url}: {exc}"]
+
+    stdout = (proc.stdout or "").strip()
+    if not stdout:
+        err_detail = (proc.stderr or "").strip().splitlines()
+        reason = err_detail[-1] if err_detail else f"exit code {proc.returncode}"
+        record_last_tool_error("yt-dlp", (proc.stderr or "").strip() or reason)
+        return [], [f"Could not read {url}: {reason}"]
+
+    try:
+        info = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        return [], [f"Invalid metadata returned for {url}: {exc}"]
+
+    if not info:
+        return [], [f"No video information found for {url}."]
+
+    if info.get("_type") == "playlist" or "entries" in info:
+        entries = list(info.get("entries") or [])
+        if not entries:
+            return [], [f"Playlist appears empty: {url}"]
+        for entry in entries:
+            if not entry:
+                continue
+            entry_url = entry.get("webpage_url") or entry.get("url")
+            if entry_url and not entry_url.startswith(("http://", "https://")):
+                entry_id = entry.get("id") or entry_url
+                if re.fullmatch(r"[A-Za-z0-9_-]{6,32}", str(entry_id)):
+                    entry_url = f"https://www.youtube.com/watch?v={entry_id}"
+                else:
+                    continue
+            if not entry_url:
+                continue
+            try:
+                safe_entry_url = validate_url(entry_url)
+            except ValueError as exc:
+                warnings.append(f"Skipped non-YouTube playlist item: {exc}")
+                continue
+            tracks.append(
+                TrackItem(
+                    url=safe_entry_url,
+                    title=entry.get("title") or "Untitled Video",
+                    channel=entry.get("channel") or entry.get("uploader") or "",
+                    duration=entry.get("duration"),
+                    trim_start=default_trim_start,
+                    trim_end=default_trim_end,
+                )
+            )
+    else:
+        raw_video_url = info.get("webpage_url") or url
+        try:
+            video_url = validate_url(raw_video_url)
+        except ValueError:
+            video_url = url
+        tracks.append(
+            TrackItem(
+                url=video_url,
+                title=info.get("title") or "Untitled Video",
+                channel=info.get("channel") or info.get("uploader") or "",
+                duration=info.get("duration"),
+                trim_start=default_trim_start,
+                trim_end=default_trim_end,
+            )
+        )
+
+    return tracks, warnings
 
 
 def resolve_urls(
@@ -800,11 +986,14 @@ def resolve_urls(
     """Resolve one or more video/playlist URLs into TrackItem entries.
 
     Invokes bundled ``bin/yt-dlp.exe`` with explicit ``deno.exe`` and ``ffmpeg.exe`` paths.
+    Uses bounded parallelism when multiple URLs are pasted while preserving input order.
     Returns ``(tracks, warnings)``.
     """
-    tracks: list[TrackItem] = []
-    warnings: list[str] = []
+    if not urls:
+        return [], []
+
     active_limits = limits or ConversionLimits()
+    bounded_urls = urls[:MAX_URLS_PER_BATCH]
 
     try:
         tools = resolve_tool_paths(bin_dir)
@@ -812,112 +1001,44 @@ def resolve_urls(
     except MissingBinaryError as exc:
         return [], [str(exc)]
 
-    for raw_url in urls:
-        try:
-            url = validate_url(raw_url)
-        except ValueError as exc:
-            warnings.append(str(exc))
-            continue
+    def _job(u: str) -> tuple[list[TrackItem], list[str]]:
+        return _resolve_single_url(
+            u,
+            base_cmd=base_cmd,
+            bin_dir=tools.bin_dir,
+            expand_playlists=expand_playlists,
+            default_trim_start=default_trim_start,
+            default_trim_end=default_trim_end,
+            active_limits=active_limits,
+        )
 
-        cmd = [
-            *base_cmd,
-            "--dump-single-json",
-            "--no-warnings",
-            "--ignore-errors",
-            "--skip-download",
-        ]
-        if expand_playlists:
-            cmd.append("--flat-playlist")
-            if active_limits.max_playlist_items is not None:
-                cmd.extend(["--playlist-end", str(active_limits.max_playlist_items)])
-        else:
-            cmd.append("--no-playlist")
-        cmd.extend(["--", url])
+    tracks: list[TrackItem] = []
+    warnings: list[str] = []
+    if len(urls) > MAX_URLS_PER_BATCH:
+        warnings.append(
+            f"Input exceeded {MAX_URLS_PER_BATCH} URLs; only the first {MAX_URLS_PER_BATCH} were processed."
+        )
 
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(tools.bin_dir),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=90,
-                creationflags=_subprocess_creationflags(),
-            )
-        except Exception as exc:
-            record_last_tool_error("yt-dlp", str(exc))
-            warnings.append(f"Could not read {url}: {exc}")
-            continue
-
-        stdout = (proc.stdout or "").strip()
-        if not stdout:
-            err_detail = (proc.stderr or "").strip().splitlines()
-            reason = err_detail[-1] if err_detail else f"exit code {proc.returncode}"
-            record_last_tool_error("yt-dlp", (proc.stderr or "").strip() or reason)
-            warnings.append(f"Could not read {url}: {reason}")
-            continue
-
-        try:
-            info = json.loads(stdout)
-        except json.JSONDecodeError as exc:
-            warnings.append(f"Invalid metadata returned for {url}: {exc}")
-            continue
-
-        if not info:
-            warnings.append(f"No video information found for {url}.")
-            continue
-
-        if info.get("_type") == "playlist" or "entries" in info:
-            entries = list(info.get("entries") or [])
-            if not entries:
-                warnings.append(f"Playlist appears empty: {url}")
-                continue
-            for entry in entries:
-                if not entry:
-                    continue
-                entry_url = entry.get("webpage_url") or entry.get("url")
-                if entry_url and not entry_url.startswith(("http://", "https://")):
-                    entry_id = entry.get("id") or entry_url
-                    if re.fullmatch(r"[A-Za-z0-9_-]{6,32}", str(entry_id)):
-                        entry_url = f"https://www.youtube.com/watch?v={entry_id}"
-                    else:
-                        continue
-                if not entry_url:
-                    continue
-                try:
-                    safe_entry_url = validate_url(entry_url)
-                except ValueError as exc:
-                    warnings.append(f"Skipped non-YouTube playlist item: {exc}")
-                    continue
-                tracks.append(
-                    TrackItem(
-                        url=safe_entry_url,
-                        title=entry.get("title") or "Untitled Video",
-                        channel=entry.get("channel") or entry.get("uploader") or "",
-                        duration=entry.get("duration"),
-                        trim_start=default_trim_start,
-                        trim_end=default_trim_end,
-                    )
-                )
-        else:
-            raw_video_url = info.get("webpage_url") or url
-            try:
-                video_url = validate_url(raw_video_url)
-            except ValueError:
-                video_url = url
-            tracks.append(
-                TrackItem(
-                    url=video_url,
-                    title=info.get("title") or "Untitled Video",
-                    channel=info.get("channel") or info.get("uploader") or "",
-                    duration=info.get("duration"),
-                    trim_start=default_trim_start,
-                    trim_end=default_trim_end,
-                )
-            )
+    if len(bounded_urls) == 1:
+        t_list, w_list = _job(bounded_urls[0])
+        tracks.extend(t_list)
+        warnings.extend(w_list)
+    else:
+        workers = min(4, len(bounded_urls))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for t_list, w_list in pool.map(_job, bounded_urls):
+                tracks.extend(t_list)
+                warnings.extend(w_list)
 
     return tracks, warnings
+
+
+def _safe_ffmpeg_path_arg(path: Path) -> str:
+    """Resolve path to an absolute filesystem path that can never be parsed as an FFmpeg option."""
+    resolved = str(path.resolve())
+    if resolved.startswith("-"):
+        resolved = f"./{resolved}"
+    return resolved
 
 
 def build_ffmpeg_wav_command(
@@ -928,7 +1049,11 @@ def build_ffmpeg_wav_command(
     start_sec: Optional[float] = None,
     end_sec: Optional[float] = None,
 ) -> list[str]:
-    """Construct an FFmpeg command that decodes local input audio to uncompressed PCM WAV."""
+    """Construct an FFmpeg command that decodes local input audio to uncompressed PCM WAV.
+
+    Uses fast input-side seeking (-ss before -i) with -t duration so trimmed clips do not
+    decode and discard the preceding portion of long audio files.
+    """
     cmd = [
         ffmpeg_exe,
         "-y",
@@ -937,15 +1062,17 @@ def build_ffmpeg_wav_command(
         "error",
         "-protocol_whitelist",
         "file,pipe",
-        "-i",
-        str(input_path),
     ]
 
-    # Placing -ss and -to after -i gives sample-accurate trimming on local audio files.
-    if start_sec is not None:
+    # Fast input-side seek before -i avoids decoding discarded prefix audio on long files.
+    if start_sec is not None and start_sec > 0:
         cmd.extend(["-ss", f"{start_sec:.3f}"])
+
+    cmd.extend(["-i", _safe_ffmpeg_path_arg(input_path)])
+
     if end_sec is not None:
-        cmd.extend(["-to", f"{end_sec:.3f}"])
+        clip_duration = max(0.001, end_sec - (start_sec or 0.0))
+        cmd.extend(["-t", f"{clip_duration:.3f}"])
 
     cmd.extend(
         [
@@ -959,7 +1086,7 @@ def build_ffmpeg_wav_command(
             "-progress",
             "pipe:1",
             "-nostats",
-            str(output_path),
+            _safe_ffmpeg_path_arg(output_path),
         ]
     )
     return cmd
@@ -1121,11 +1248,26 @@ def convert_track(
         output_dir, est_bytes, headroom_bytes=active_limits.min_free_disk_headroom_bytes
     )
 
-    def emit(status: str, progress: float, detail: str = "") -> None:
-        if status_callback:
-            status_callback(status, progress, detail)
+    last_emit_status = ""
+    last_emit_ts = 0.0
 
-    emit("Downloading", 0.02, "Fetching best audio stream...")
+    def emit(status: str, progress: float, detail: str = "", *, force: bool = False) -> None:
+        nonlocal last_emit_status, last_emit_ts
+        if not status_callback:
+            return
+        now = time.monotonic()
+        if (
+            not force
+            and status == last_emit_status
+            and progress < 1.0
+            and (now - last_emit_ts) < MIN_PROGRESS_INTERVAL_S
+        ):
+            return
+        last_emit_status = status
+        last_emit_ts = now
+        status_callback(status, progress, detail)
+
+    emit("Downloading", 0.02, "Fetching best audio stream...", force=True)
 
     with tempfile.TemporaryDirectory(prefix="yt2wav_") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -1134,9 +1276,18 @@ def convert_track(
         dl_cmd = [
             *base_cmd,
             "-f",
-            "bestaudio/best",
+            "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
             "--no-playlist",
             "--no-warnings",
+            "--no-cache-dir",
+            "--concurrent-fragments",
+            "4",
+            "--socket-timeout",
+            "15",
+            "--retries",
+            "3",
+            "--fragment-retries",
+            "3",
             "--newline",
             "--progress",
             "--progress-template",
@@ -1193,44 +1344,48 @@ def convert_track(
             if settings.sample_rate % 1000 == 0
             else settings.sample_rate / 1000
         )
-        emit("Converting", 0.70, f"Encoding {settings.bit_depth} @ {sr_khz} kHz...")
+        emit("Converting", 0.70, f"Encoding {settings.bit_depth} @ {sr_khz} kHz...", force=True)
 
         def on_ffmpeg_progress(ratio: float, detail: str) -> None:
             emit("Converting", 0.70 + ratio * 0.29, detail)
 
-        # Transcode inside the private temp directory first, then atomically reserve and place
-        # the final output to prevent TOCTOU overwrites or symlink escapes in output_dir.
-        staged_wav = tmp_path / "output.wav"
-        transcode_to_wav(
-            input_path=downloaded_file,
-            output_path=staged_wav,
-            settings=settings,
-            start_sec=start_sec,
-            end_sec=end_sec,
-            expected_duration=track.duration,
-            progress_callback=on_ffmpeg_progress,
-            cancel_event=cancel_event,
-            ffmpeg_exe=str(tools.ffmpeg),
-        )
-
-        final_path = reserve_unique_output_path(output_dir, stem, ".wav")
+        # Stage WAV directly inside output_dir under a unique temporary name so final placement
+        # is always a zero-copy O(1) same-filesystem atomic rename (no cross-volume copy I/O).
+        output_dir.mkdir(parents=True, exist_ok=True)
+        staged_wav = output_dir / f".youwav_tmp_{uuid.uuid4().hex}.wav"
+        _verify_path_within_dir(output_dir, staged_wav)
         try:
+            transcode_to_wav(
+                input_path=downloaded_file,
+                output_path=staged_wav,
+                settings=settings,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                expected_duration=track.duration,
+                progress_callback=on_ffmpeg_progress,
+                cancel_event=cancel_event,
+                ffmpeg_exe=str(tools.ffmpeg),
+            )
+
+            final_path = reserve_unique_output_path(output_dir, stem, ".wav")
             try:
                 os.replace(str(staged_wav), str(final_path))
-            except OSError:
-                # Cross-device move (e.g. C:\Temp -> D:\Downloads)
-                shutil.copyfile(str(staged_wav), str(final_path))
-        except Exception:
+            except Exception:
+                try:
+                    final_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        finally:
             try:
-                final_path.unlink(missing_ok=True)
+                staged_wav.unlink(missing_ok=True)
             except OSError:
                 pass
-            raise
 
         if not final_path.is_file() or final_path.stat().st_size <= 44:
             msg = f"Expected WAV output was not created or is empty: {final_path.name}"
             record_last_tool_error("ffmpeg", msg)
             raise RuntimeError(msg)
 
-        emit("Done", 1.0, final_path.name)
+        emit("Done", 1.0, final_path.name, force=True)
         return final_path

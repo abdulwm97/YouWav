@@ -17,6 +17,7 @@ VALID_THEMES = ("dark", "light", "system")
 DEFAULT_THEME = "dark"
 DEFAULT_SAMPLE_RATE = "48 kHz (Studio)"
 DEFAULT_BIT_DEPTH = "24-bit PCM"
+MAX_SETTINGS_BYTES = 65_536
 
 _THEME_TO_LABEL = {
     "dark": "Dark",
@@ -93,6 +94,11 @@ def load_settings(path: Optional[Path] = None) -> UserSettings:
     defaults = default_settings()
 
     try:
+        if cfg_path.is_symlink():
+            return defaults
+        stat = cfg_path.stat()
+        if stat.st_size > MAX_SETTINGS_BYTES:
+            return defaults
         raw_text = cfg_path.read_text(encoding="utf-8")
     except OSError:
         return defaults
@@ -108,7 +114,12 @@ def load_settings(path: Optional[Path] = None) -> UserSettings:
     theme = normalize_theme(data.get("theme"), default=defaults.theme)
 
     raw_out = data.get("output_dir")
-    if isinstance(raw_out, str) and raw_out.strip():
+    if (
+        isinstance(raw_out, str)
+        and raw_out.strip()
+        and len(raw_out.strip()) <= 512
+        and not any(ord(ch) < 32 for ch in raw_out)
+    ):
         output_dir = raw_out.strip()
     else:
         output_dir = defaults.output_dir
@@ -130,6 +141,8 @@ def load_settings(path: Optional[Path] = None) -> UserSettings:
 def save_settings(settings: UserSettings, path: Optional[Path] = None) -> bool:
     """Atomically write user settings JSON to disk. Returns True on success."""
     cfg_path = path if path is not None else get_settings_path()
+    if cfg_path.is_symlink():
+        return False
     payload = json.dumps(settings.to_dict(), indent=2) + "\n"
     tmp_path: Optional[Path] = None
     try:

@@ -7,7 +7,9 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import Callable, Optional
@@ -17,12 +19,15 @@ from customtkinter.windows.widgets.appearance_mode import AppearanceModeTracker
 
 from converter import (
     BIT_DEPTHS,
+    MAX_URLS_PER_BATCH,
+    MIN_PROGRESS_INTERVAL_S,
     SAMPLE_RATES,
     AudioSettings,
     ConversionCancelled,
     ConversionLimits,
     DiagnosticsInfo,
     TrackItem,
+    _redact_user_home,
     convert_track,
     extract_urls_from_text,
     format_duration,
@@ -91,6 +96,7 @@ DONE_PROGRESS_COLOR = ("#1A7F37", "#3FB950")
 ERROR_PROGRESS_COLOR = ("#CF222E", "#F85149")
 
 URL_PLACEHOLDER = "Paste YouTube video or playlist links here... (one link per line)"
+MAX_CLIPBOARD_PASTE_CHARS = 200_000
 
 
 def _windows_explorer_exe() -> str:
@@ -786,7 +792,7 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
         if not text:
             return
         self.clipboard_clear()
-        self.clipboard_append(text)
+        self.clipboard_append(_redact_user_home(text))
         self.copy_log_btn.configure(text="Copied!")
         self.after(
             1500,
@@ -2088,6 +2094,8 @@ class YouTubeToWavApp(ctk.CTk):
         except tk.TclError:
             return
         if clip:
+            if len(clip) > MAX_CLIPBOARD_PASTE_CHARS:
+                clip = clip[:MAX_CLIPBOARD_PASTE_CHARS]
             self._hide_url_placeholder()
             current = self.url_textbox.get("1.0", "end").strip()
             if current:
@@ -2115,7 +2123,7 @@ class YouTubeToWavApp(ctk.CTk):
                 f"This path points to a network share:\n{raw_dir}\n\nOpen it anyway?",
             ):
                 return
-        folder = Path(raw_dir)
+        folder = Path(raw_dir).resolve()
         try:
             folder.mkdir(parents=True, exist_ok=True)
             if not folder.is_dir():
@@ -2365,14 +2373,41 @@ class YouTubeToWavApp(ctk.CTk):
 
         def batch_worker() -> None:
             total = len(pending_ids)
+            workers = max(1, min(4, limits.max_workers, total))
+            state_lock = threading.Lock()
+            track_progress: dict[str, float] = {tid: 0.0 for tid in pending_ids}
             produced_files: list[Path] = []
             failed = 0
+            completed_count = 0
             last_error_msg: Optional[str] = None
+            last_footer_ts = 0.0
 
-            for idx, tid in enumerate(pending_ids):
+            def schedule_footer(phase: str, title: str, *, force: bool = False) -> None:
+                nonlocal last_footer_ts
+                now = time.monotonic()
+                with state_lock:
+                    if not force and (now - last_footer_ts) < MIN_PROGRESS_INTERVAL_S:
+                        return
+                    last_footer_ts = now
+                    overall = sum(track_progress.values()) / total
+                    done_so_far = completed_count
+                if workers > 1 and total > 1:
+                    label = f"{phase}... ({min(done_so_far + 1, total)} of {total}): {title[:44]}"
+                else:
+                    label = f"{phase}... ({min(done_so_far + 1, total)} of {total}): {title[:48]}"
+                self.after(
+                    0,
+                    lambda ov=overall, txt=label: (
+                        set_progress_bar(self.overall_progress, ov),
+                        self._set_status(txt, dot="active"),
+                    ),
+                )
+
+            def process_one(tid: str) -> None:
+                nonlocal failed, completed_count, last_error_msg
                 row = self._rows.get(tid)
                 if not row:
-                    continue
+                    return
                 track = row.track
 
                 if self._cancel_event.is_set():
@@ -2380,15 +2415,9 @@ class YouTubeToWavApp(ctk.CTk):
                         0,
                         lambda r=row: r.update_status("Cancelled", 0.0, "Cancelled"),
                     )
-                    continue
+                    return
 
-                self.after(
-                    0,
-                    lambda i=idx, t=track: self._set_status(
-                        f"Downloading... ({i + 1} of {total}): {t.title[:48]}",
-                        dot="active",
-                    ),
-                )
+                schedule_footer("Downloading", track.title, force=True)
 
                 def on_track_update(
                     status: str,
@@ -2396,23 +2425,17 @@ class YouTubeToWavApp(ctk.CTk):
                     detail: str,
                     *,
                     target_row: TrackRow = row,
-                    track_index: int = idx,
+                    track_id: str = tid,
                     track_title: str = track.title,
                 ) -> None:
-                    overall = (track_index + progress) / total
-                    live_phase = (
-                        f"{status}... ({track_index + 1} of {total}): {track_title[:48]}"
-                        if status in ("Downloading", "Converting")
-                        else None
-                    )
+                    with state_lock:
+                        track_progress[track_id] = max(0.0, min(1.0, progress))
                     self.after(
                         0,
-                        lambda: (
-                            target_row.update_status(status, progress, detail),
-                            set_progress_bar(self.overall_progress, overall),
-                            live_phase and self._set_status(live_phase, dot="active"),
-                        ),
+                        lambda: target_row.update_status(status, progress, detail),
                     )
+                    if status in ("Downloading", "Converting"):
+                        schedule_footer(status, track_title, force=(progress <= 0.05))
 
                 try:
                     out_path = convert_track(
@@ -2427,11 +2450,16 @@ class YouTubeToWavApp(ctk.CTk):
                         raise RuntimeError(
                             f"Conversion produced no valid WAV file at {out_path}"
                         )
-                    produced_files.append(out_path)
+                    with state_lock:
+                        produced_files.append(out_path)
+                        track_progress[tid] = 1.0
+                        completed_count += 1
+                        overall_now = sum(track_progress.values()) / total
                     self.after(
                         0,
-                        lambda r=row, p=str(out_path): r.update_status(
-                            "Done", 1.0, Path(p).name, output_path=p
+                        lambda r=row, p=str(out_path), ov=overall_now: (
+                            r.update_status("Done", 1.0, Path(p).name, output_path=p),
+                            set_progress_bar(self.overall_progress, ov),
                         ),
                     )
                 except ConversionCancelled:
@@ -2439,26 +2467,28 @@ class YouTubeToWavApp(ctk.CTk):
                         0,
                         lambda r=row: r.update_status("Cancelled", 0.0, "Cancelled"),
                     )
-                    for rem_tid in pending_ids[idx + 1 :]:
-                        rem_row = self._rows.get(rem_tid)
-                        if rem_row:
-                            self.after(
-                                0,
-                                lambda r=rem_row: r.update_status(
-                                    "Cancelled", 0.0, "Cancelled"
-                                ),
-                            )
-                    break
                 except Exception as exc:
-                    failed += 1
                     err_msg = str(exc).strip() or "Unknown conversion error"
-                    last_error_msg = err_msg
+                    with state_lock:
+                        failed += 1
+                        completed_count += 1
+                        track_progress[tid] = 1.0
+                        last_error_msg = err_msg
                     track.error = err_msg
                     record_last_tool_error("conversion", err_msg)
                     self.after(
                         0,
                         lambda r=row, msg=err_msg: r.update_status("Error", 0.0, msg),
                     )
+
+            if workers == 1:
+                for tid in pending_ids:
+                    process_one(tid)
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(process_one, tid) for tid in pending_ids]
+                    for fut in futures:
+                        fut.result()
 
             self.after(
                 0,
