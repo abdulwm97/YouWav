@@ -21,14 +21,14 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Optional
-from urllib.parse import urlparse
+from typing import Callable, Optional
+from urllib.parse import parse_qs, urlparse
 
 from version import APP_NAME, APP_VERSION
 
 
 SAMPLE_RATES = {
-    "44.1 kHz (CD)": 44100,
+    "44.1 kHz (CD Quality)": 44100,
     "48 kHz (Studio)": 48000,
     "96 kHz (Hi-Res)": 96000,
 }
@@ -45,10 +45,7 @@ BYTES_PER_SAMPLE = {
     "32-bit Float": 4,
 }
 
-CHANNELS = {
-    "Stereo (2 ch)": 2,
-    "Mono (1 ch)": 1,
-}
+STEREO_CHANNELS = 2
 
 WINDOWS_RESERVED_NAMES = frozenset(
     {
@@ -61,9 +58,14 @@ WINDOWS_RESERVED_NAMES = frozenset(
     }
 )
 
-DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = (
-    "youtube.com",
-    "youtu.be",
+YOUTUBE_ALLOWED_HOSTS: frozenset[str] = frozenset(
+    {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+    }
 )
 
 BUNDLED_DOC_ALLOWLIST: frozenset[str] = frozenset(
@@ -76,6 +78,56 @@ BUNDLED_DOC_ALLOWLIST: frozenset[str] = frozenset(
 PROGRESS_PREFIX = "YT2WAV_PROG:"
 MAX_STDERR_LINES = 500
 MAX_STDERR_BYTES = 65536
+
+_last_error_lock = threading.Lock()
+_last_tool_error: Optional[str] = None
+
+
+def record_last_tool_error(tool: str, reason: str) -> str:
+    """Store the most recent yt-dlp/ffmpeg failure message for diagnostics."""
+    global _last_tool_error
+    cleaned = reason.strip() or "Unknown error"
+    entry = f"[{tool}] {cleaned}"
+    with _last_error_lock:
+        _last_tool_error = entry
+    return entry
+
+
+def get_last_tool_error() -> Optional[str]:
+    """Return the most recent recorded yt-dlp/ffmpeg error, if any."""
+    with _last_error_lock:
+        return _last_tool_error
+
+
+def clear_last_tool_error() -> None:
+    """Clear the stored last tool error."""
+    global _last_tool_error
+    with _last_error_lock:
+        _last_tool_error = None
+
+
+def get_default_output_dir() -> Path:
+    """Return the default WAV output directory (directly inside user's Downloads)."""
+    return Path.home() / "Downloads"
+
+
+def is_radio_mix_url(url: str) -> bool:
+    """Return True if URL points to an auto-generated YouTube Radio/Mix playlist.
+
+    Detects ``list=RD...`` (including RDAMVM, RDCLAK, RDMM, RDEM) and ``start_radio=1``.
+    """
+    try:
+        parsed = urlparse(url.strip())
+    except Exception:
+        return False
+    params = parse_qs(parsed.query, keep_blank_values=False)
+    for list_id in params.get("list", []):
+        if list_id.strip().upper().startswith("RD"):
+            return True
+    for radio_val in params.get("start_radio", []):
+        if radio_val.strip().lower() in ("1", "true", "yes"):
+            return True
+    return False
 
 
 class ConversionCancelled(Exception):
@@ -93,12 +145,10 @@ class ConversionLimits:
     max_playlist_items: Optional[int] = 200
     max_filesize: Optional[str] = "500M"
     allow_live_streams: bool = False
-    allowed_hosts: Optional[tuple[str, ...]] = DEFAULT_ALLOWED_HOSTS
-    block_private_hosts: bool = True
     min_free_disk_headroom_bytes: int = 50 * 1024 * 1024
 
     @classmethod
-    def from_env(cls, *, allow_other_hosts: bool = False) -> ConversionLimits:
+    def from_env(cls) -> ConversionLimits:
         """Build limits with optional environment variable overrides."""
         playlist_raw = os.environ.get("YOUWAV_MAX_PLAYLIST_ITEMS", "").strip().lower()
         max_playlist: Optional[int] = cls.max_playlist_items
@@ -114,15 +164,6 @@ class ConversionLimits:
         elif size_raw and re.fullmatch(r"\d+(\.\d+)?[KMGTP]?i?B?", size_raw, re.IGNORECASE):
             max_size = size_raw
 
-        hosts_env = os.environ.get("YOUWAV_ALLOWED_HOSTS", "").strip()
-        if allow_other_hosts or hosts_env.lower() in ("*", "any", "none"):
-            allowed_hosts: Optional[tuple[str, ...]] = None
-        elif hosts_env:
-            parsed = tuple(h.strip().lower() for h in hosts_env.split(",") if h.strip())
-            allowed_hosts = parsed or DEFAULT_ALLOWED_HOSTS
-        else:
-            allowed_hosts = DEFAULT_ALLOWED_HOSTS
-
         allow_live = os.environ.get("YOUWAV_ALLOW_LIVE", "").strip().lower() in (
             "1",
             "true",
@@ -132,7 +173,6 @@ class ConversionLimits:
             max_playlist_items=max_playlist,
             max_filesize=max_size,
             allow_live_streams=allow_live,
-            allowed_hosts=allowed_hosts,
         )
 
 
@@ -176,6 +216,7 @@ class DiagnosticsInfo:
     yt_dlp: ToolStatus
     deno: ToolStatus
     ffmpeg: ToolStatus
+    last_error: Optional[str] = None
 
     def to_report_text(self, *, redact_home: bool = True) -> str:
         fmt = _redact_user_home if redact_home else (lambda s: s)
@@ -190,6 +231,8 @@ class DiagnosticsInfo:
             f"  deno   : {self.deno.version} (ok={self.deno.ok}) [{fmt(str(self.deno.path))}]",
             f"  ffmpeg : {self.ffmpeg.version} (ok={self.ffmpeg.ok}) [{fmt(str(self.ffmpeg.path))}]",
         ]
+        if self.last_error:
+            lines.extend(["", "Last Tool Error:", f"  {fmt(self.last_error)}"])
         return "\n".join(lines)
 
 
@@ -197,7 +240,11 @@ class DiagnosticsInfo:
 class AudioSettings:
     sample_rate: int = 44100
     bit_depth: str = "16-bit PCM"
-    channels: int = 2
+    channels: int = STEREO_CHANNELS
+
+    def __post_init__(self) -> None:
+        if self.channels != STEREO_CHANNELS:
+            raise ValueError(f"Only stereo ({STEREO_CHANNELS} channels) output is supported.")
 
     @property
     def ffmpeg_codec(self) -> str:
@@ -372,6 +419,7 @@ def get_diagnostics(bin_dir: Optional[Path] = None) -> DiagnosticsInfo:
         yt_dlp=probe_tool_version("yt-dlp", tools.yt_dlp, ["--ignore-config", "--version"]),
         deno=probe_tool_version("deno", tools.deno, ["--version"]),
         ffmpeg=probe_tool_version("ffmpeg", tools.ffmpeg, ["-version"]),
+        last_error=get_last_tool_error(),
     )
 
 
@@ -402,7 +450,9 @@ def update_yt_dlp(bin_dir: Optional[Path] = None) -> tuple[bool, str]:
             part.strip() for part in (proc.stdout, proc.stderr) if part and part.strip()
         ).strip()
         if proc.returncode != 0:
-            return False, output or f"yt-dlp exited with code {proc.returncode}."
+            msg = output or f"yt-dlp exited with code {proc.returncode}."
+            record_last_tool_error("yt-dlp -U", msg)
+            return False, msg
 
         check = probe_tool_version("yt-dlp", yt_dlp_exe, ["--ignore-config", "--version"])
         if not check.ok:
@@ -596,12 +646,8 @@ def _is_private_or_local_host(hostname: str) -> bool:
     )
 
 
-def validate_url(
-    url: str,
-    allowed_hosts: Optional[Iterable[str]] = DEFAULT_ALLOWED_HOSTS,
-    block_private_hosts: bool = True,
-) -> str:
-    """Validate URL scheme, syntax, option-injection safety, and optional host allowlist."""
+def validate_url(url: str) -> str:
+    """Validate URL scheme, syntax, option-injection safety, and strict YouTube host allowlist."""
     cleaned = url.strip()
     if not cleaned:
         raise ValueError("URL cannot be empty.")
@@ -617,18 +663,14 @@ def validate_url(
     if not hostname:
         raise ValueError(f"URL is missing a hostname: {cleaned}")
 
-    if block_private_hosts and _is_private_or_local_host(hostname):
+    if _is_private_or_local_host(hostname):
         raise ValueError(f"Refusing local/private network URL: {hostname}")
 
-    if allowed_hosts is not None:
-        normalized = [h.strip().lower().lstrip(".") for h in allowed_hosts if h.strip()]
-        if normalized and not any(
-            hostname == domain or hostname.endswith("." + domain) for domain in normalized
-        ):
-            raise ValueError(
-                f"Host '{hostname}' is not in the allowed list ({', '.join(normalized)}). "
-                "Uncheck 'YouTube links only' (or set YOUWAV_ALLOWED_HOSTS=*) to allow other sites."
-            )
+    if hostname not in YOUTUBE_ALLOWED_HOSTS:
+        raise ValueError(
+            f"Only YouTube links are supported (youtube.com, youtu.be, music.youtube.com). "
+            f"Unsupported host: '{hostname}'."
+        )
 
     return cleaned
 
@@ -657,6 +699,8 @@ def build_yt_dlp_base_args(tools: ToolPaths) -> list[str]:
         str(yt_dlp_exe),
         "--ignore-config",
         "--no-cookies-from-browser",
+        "--ies",
+        "default,-generic",
         "--no-js-runtimes",
         "--js-runtimes",
         f"deno:{deno_exe}",
@@ -747,7 +791,7 @@ def _run_streaming_process(
 
 def resolve_urls(
     urls: list[str],
-    expand_playlists: bool = True,
+    expand_playlists: bool = False,
     default_trim_start: str = "",
     default_trim_end: str = "",
     bin_dir: Optional[Path] = None,
@@ -770,11 +814,7 @@ def resolve_urls(
 
     for raw_url in urls:
         try:
-            url = validate_url(
-                raw_url,
-                allowed_hosts=active_limits.allowed_hosts,
-                block_private_hosts=active_limits.block_private_hosts,
-            )
+            url = validate_url(raw_url)
         except ValueError as exc:
             warnings.append(str(exc))
             continue
@@ -806,6 +846,7 @@ def resolve_urls(
                 creationflags=_subprocess_creationflags(),
             )
         except Exception as exc:
+            record_last_tool_error("yt-dlp", str(exc))
             warnings.append(f"Could not read {url}: {exc}")
             continue
 
@@ -813,6 +854,7 @@ def resolve_urls(
         if not stdout:
             err_detail = (proc.stderr or "").strip().splitlines()
             reason = err_detail[-1] if err_detail else f"exit code {proc.returncode}"
+            record_last_tool_error("yt-dlp", (proc.stderr or "").strip() or reason)
             warnings.append(f"Could not read {url}: {reason}")
             continue
 
@@ -844,13 +886,9 @@ def resolve_urls(
                 if not entry_url:
                     continue
                 try:
-                    safe_entry_url = validate_url(
-                        entry_url,
-                        allowed_hosts=active_limits.allowed_hosts,
-                        block_private_hosts=active_limits.block_private_hosts,
-                    )
+                    safe_entry_url = validate_url(entry_url)
                 except ValueError as exc:
-                    warnings.append(f"Skipped playlist item: {exc}")
+                    warnings.append(f"Skipped non-YouTube playlist item: {exc}")
                     continue
                 tracks.append(
                     TrackItem(
@@ -865,11 +903,7 @@ def resolve_urls(
         else:
             raw_video_url = info.get("webpage_url") or url
             try:
-                video_url = validate_url(
-                    raw_video_url,
-                    allowed_hosts=active_limits.allowed_hosts,
-                    block_private_hosts=active_limits.block_private_hosts,
-                )
+                video_url = validate_url(raw_video_url)
             except ValueError:
                 video_url = url
             tracks.append(
@@ -986,9 +1020,13 @@ def transcode_to_wav(
             cancel_event=cancel_event,
         )
         if return_code != 0:
-            raise RuntimeError(f"FFmpeg failed (exit {return_code}): {stderr_output.strip()}")
-        if not output_path.exists() or output_path.stat().st_size == 0:
-            raise RuntimeError("FFmpeg completed but produced an empty WAV file.")
+            msg = f"FFmpeg failed (exit {return_code}): {stderr_output.strip() or 'no stderr output'}"
+            record_last_tool_error("ffmpeg", msg)
+            raise RuntimeError(msg)
+        if not output_path.exists() or output_path.stat().st_size <= 44:
+            msg = "FFmpeg completed but produced an empty or invalid WAV file."
+            record_last_tool_error("ffmpeg", msg)
+            raise RuntimeError(msg)
         return output_path
     except Exception:
         if output_path.exists():
@@ -1073,11 +1111,7 @@ def convert_track(
         raise ConversionCancelled("Cancelled before starting.")
 
     active_limits = limits or ConversionLimits()
-    safe_url = validate_url(
-        track.url,
-        allowed_hosts=active_limits.allowed_hosts,
-        block_private_hosts=active_limits.block_private_hosts,
-    )
+    safe_url = validate_url(track.url)
     tools = resolve_tool_paths(bin_dir)
     base_cmd = build_yt_dlp_base_args(tools)
     start_sec, end_sec = validate_trim_range(track.trim_start, track.trim_end, track.duration)
@@ -1131,6 +1165,7 @@ def convert_track(
         if return_code != 0:
             err_lines = [ln.strip() for ln in stderr_output.splitlines() if ln.strip()]
             err_summary = err_lines[-1] if err_lines else f"yt-dlp exited with code {return_code}"
+            record_last_tool_error("yt-dlp", "\n".join(err_lines[-6:]) or err_summary)
             raise RuntimeError(err_summary)
 
         candidates = [
@@ -1139,9 +1174,9 @@ def convert_track(
             if p.is_file() and not p.name.endswith((".part", ".ytdl"))
         ]
         if not candidates:
-            raise RuntimeError(
-                "No audio stream downloaded (video may be a live stream or exceed max filesize)."
-            )
+            msg = "No audio stream downloaded (video may be a live stream, filtered out, or exceed max filesize)."
+            record_last_tool_error("yt-dlp", msg)
+            raise RuntimeError(msg)
         downloaded_file = candidates[0]
 
         if cancel_event and cancel_event.is_set():
@@ -1191,6 +1226,11 @@ def convert_track(
             except OSError:
                 pass
             raise
+
+        if not final_path.is_file() or final_path.stat().st_size <= 44:
+            msg = f"Expected WAV output was not created or is empty: {final_path.name}"
+            record_last_tool_error("ffmpeg", msg)
+            raise RuntimeError(msg)
 
         emit("Done", 1.0, final_path.name)
         return final_path

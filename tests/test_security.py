@@ -141,6 +141,8 @@ def test_yt_dlp_base_args_ignore_config_and_cookies() -> None:
     args = converter.build_yt_dlp_base_args(tools)
     assert "--ignore-config" in args
     assert "--no-cookies-from-browser" in args
+    assert "--ies" in args
+    assert "default,-generic" in args
     assert "--no-js-runtimes" in args
     assert f"deno:{tools.deno}" in args
 
@@ -176,12 +178,16 @@ def test_update_yt_dlp_pins_repo_and_rolls_back_on_broken_binary(tmp_path: Path)
 # --- H-4: URL validation, `--` delimiter, configurable allowlist, FFmpeg protocol whitelist ---
 
 
-def test_validate_url_blocks_flags_private_ips_and_supports_configurable_hosts() -> None:
-    assert (
-        converter.validate_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
-        == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-    )
-    assert converter.validate_url("https://youtu.be/dQw4w9WgXcQ") == "https://youtu.be/dQw4w9WgXcQ"
+def test_validate_url_enforces_strict_youtube_only_and_blocks_flags_and_private_ips() -> None:
+    for ok_url in (
+        "https://youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://www.youtube.com/shorts/abc123XYZ00",
+        "https://youtu.be/dQw4w9WgXcQ",
+    ):
+        assert converter.validate_url(ok_url) == ok_url
 
     for bad in (
         "--exec=calc.exe",
@@ -191,17 +197,11 @@ def test_validate_url_blocks_flags_private_ips_and_supports_configurable_hosts()
         "http://169.254.169.254/latest/meta-data/",
         "https://youtube.com/watch?v=1\n--exec",
         "https://vimeo.com/12345",
+        "https://evil.youtube.com/watch?v=1",
+        "https://youtube.com.evil.com/watch?v=1",
     ):
         with pytest.raises(ValueError):
             converter.validate_url(bad)
-
-    # Configurable: allowing other public hosts works while still blocking private/loopback
-    assert (
-        converter.validate_url("https://vimeo.com/12345", allowed_hosts=None)
-        == "https://vimeo.com/12345"
-    )
-    with pytest.raises(ValueError, match="local/private"):
-        converter.validate_url("http://127.0.0.1/internal", allowed_hosts=None)
 
 
 def test_resolve_urls_uses_option_terminator_and_sanitizes_malicious_webpage_url() -> None:
@@ -320,12 +320,10 @@ def test_windows_explorer_is_explicit_path_and_unc_detected() -> None:
 def test_conversion_limits_from_env_can_disable_caps(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("YOUWAV_MAX_PLAYLIST_ITEMS", "unlimited")
     monkeypatch.setenv("YOUWAV_MAX_FILESIZE", "none")
-    monkeypatch.setenv("YOUWAV_ALLOWED_HOSTS", "*")
     monkeypatch.setenv("YOUWAV_ALLOW_LIVE", "1")
     limits = converter.ConversionLimits.from_env()
     assert limits.max_playlist_items is None
     assert limits.max_filesize is None
-    assert limits.allowed_hosts is None
     assert limits.allow_live_streams is True
 
 

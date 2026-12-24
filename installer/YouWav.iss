@@ -31,6 +31,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 RestartApplications=no
+SetupIconFile=..\assets\youwav.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 ; Optional Authenticode signing hook (pass /DEnableSignTool=1 and /Ssigntool=... to ISCC.exe)
 #ifdef EnableSignTool

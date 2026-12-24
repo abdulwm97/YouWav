@@ -3,7 +3,7 @@
 A native Windows desktop app built with Python, CustomTkinter, and self-contained, SHA-256-verified bundled binaries (`yt-dlp.exe`, `deno.exe`, and LGPL `ffmpeg.exe`).
 
 ## Features
-- **Audio Settings**: Choose sample rate (`44.1 kHz`, `48 kHz`, `96 kHz`), bit depth (`16-bit PCM`, `24-bit PCM`, `32-bit Float`), and channels (`Stereo` / `Mono`).
+- **Audio Settings**: Choose sample rate (`44.1 kHz`, `48 kHz`, `96 kHz`) and bit depth (`16-bit PCM`, `24-bit PCM`, `32-bit Float`) for stereo WAV output.
 - **Batch & Playlist Support**: Paste a single YouTube video, a playlist link, or multiple URLs (one per line) and convert the entire queue.
 - **Precise Start/End Trimming**: Set default trim timestamps (`SS`, `MM:SS`, or `HH:MM:SS`) or edit start/end times per track directly in the queue.
 - **Self-Contained `bin/` Binaries**: Runs pinned `bin/yt-dlp.exe`, `bin/deno.exe`, and `bin/ffmpeg.exe` via explicit file paths—no global PATH setup, Node.js, or FFmpeg installation required.
@@ -11,7 +11,7 @@ A native Windows desktop app built with Python, CustomTkinter, and self-containe
 
 ## Configurable Safety Limits
 Default limits protect against accidental massive playlists, infinite live streams, and non-YouTube SSRF URLs, while remaining configurable for power users:
-- **Host allowlist**: Defaults to `youtube.com` / `youtu.be`. Uncheck **YouTube links only** in the UI—or set `YOUWAV_ALLOWED_HOSTS=*` (or a comma-separated domain list)—to allow other `yt-dlp`-supported public sites (private/loopback IPs remain blocked).
+- **YouTube-only URL enforcement**: Strictly accepts `youtube.com`, `www.youtube.com`, `m.youtube.com`, `music.youtube.com`, and `youtu.be` (`http`/`https`) links and disables `yt-dlp`'s generic extractor fallback (`--ies default,-generic`).
 - **Playlist cap**: Defaults to `200` items (`--playlist-end`). Override with `YOUWAV_MAX_PLAYLIST_ITEMS=500` or disable with `YOUWAV_MAX_PLAYLIST_ITEMS=unlimited`.
 - **Max download size**: Defaults to `500M` (`--max-filesize`). Override with `YOUWAV_MAX_FILESIZE=2G` or disable with `YOUWAV_MAX_FILESIZE=unlimited`.
 - **Live streams**: Blocked by default (`!is_live & !is_upcoming`). Opt in with `YOUWAV_ALLOW_LIVE=1`.

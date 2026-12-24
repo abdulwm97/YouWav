@@ -10,6 +10,7 @@ datas = [
     *collect_data_files("customtkinter"),
     (str(project_root / "LICENSE"), "."),
     (str(project_root / "THIRD_PARTY_NOTICES.md"), "."),
+    (str(project_root / "assets" / "youwav.ico"), "assets"),
 ]
 
 a = Analysis(
@@ -41,6 +42,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="YouWav",
+    icon=str(project_root / "assets" / "youwav.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
