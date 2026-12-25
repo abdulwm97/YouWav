@@ -508,7 +508,8 @@ def test_convert_track_uses_strict_audio_only_format_and_workers_limit(
 
     fmt_idx = captured_cmd.index("-f")
     fmt_expr = captured_cmd[fmt_idx + 1]
-    assert all(part.startswith("bestaudio") for part in fmt_expr.split("/"))
+    assert fmt_expr == "bestaudio/best"
+    assert "--print" in captured_cmd
     assert "--concurrent-fragments" in captured_cmd
     assert "--socket-timeout" in captured_cmd
 

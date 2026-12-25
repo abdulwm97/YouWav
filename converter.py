@@ -29,6 +29,8 @@ from urllib.parse import parse_qs, urlparse
 from version import APP_NAME, APP_VERSION
 
 
+OUTPUT_FORMATS = ("wav", "mp4")
+
 SAMPLE_RATES = {
     "44.1 kHz (CD Quality)": 44100,
     "48 kHz (Studio)": 48000,
@@ -46,6 +48,23 @@ BYTES_PER_SAMPLE = {
     "24-bit PCM": 3,
     "32-bit Float": 4,
 }
+
+MP4_RESOLUTIONS: dict[str, Optional[int]] = {
+    "Best Available": None,
+    "2160p (4K)": 2160,
+    "1440p (2K)": 1440,
+    "1080p (Full HD)": 1080,
+    "720p (HD)": 720,
+    "480p (SD)": 480,
+}
+
+MP4_VIDEO_CODECS: dict[str, str] = {
+    "Best Quality (VP9/AV1 + Opus)": "best",
+    "H.264 (Max Compatibility)": "h264",
+}
+
+MP4_REMUX_VIDEO_CODECS = frozenset({"h264", "hevc", "vp9", "av1", "mpeg4"})
+MP4_REMUX_AUDIO_CODECS = frozenset({"aac", "mp3", "opus", "alac", "ac3", "eac3"})
 
 STEREO_CHANNELS = 2
 
@@ -78,8 +97,14 @@ BUNDLED_DOC_ALLOWLIST: frozenset[str] = frozenset(
 )
 
 PROGRESS_PREFIX = "YT2WAV_PROG:"
+STREAM_META_PREFIX = "YT2WAV_META:"
+STREAM_META_PRINT_TEMPLATE = (
+    f"before_dl:{STREAM_META_PREFIX}"
+    "%(format_id)s|%(resolution)s|%(fps)s|%(vcodec)s|%(acodec)s|%(tbr)s|%(abr)s|%(ext)s"
+)
 MAX_STDERR_LINES = 500
 MAX_STDERR_BYTES = 65536
+MAX_CONVERSION_LOGS = 40
 MAX_URL_LENGTH = 2048
 MAX_URLS_PER_BATCH = 200
 MAX_RAW_URL_TEXT_CHARS = 500_000
@@ -94,6 +119,32 @@ _TRIM_ALLOWLIST_RE = re.compile(
 
 _last_error_lock = threading.Lock()
 _last_tool_error: Optional[str] = None
+_conversion_logs_lock = threading.Lock()
+_conversion_logs: list[str] = []
+
+
+def record_conversion_log(message: str) -> str:
+    """Append a home-redacted stream/FFmpeg diagnostic line to the session ring buffer."""
+    entry = _redact_user_home(message.strip())
+    if not entry:
+        return ""
+    with _conversion_logs_lock:
+        _conversion_logs.append(entry)
+        if len(_conversion_logs) > MAX_CONVERSION_LOGS:
+            del _conversion_logs[:-MAX_CONVERSION_LOGS]
+    return entry
+
+
+def get_conversion_logs() -> tuple[str, ...]:
+    """Return recent stream-selection and FFmpeg diagnostic lines."""
+    with _conversion_logs_lock:
+        return tuple(_conversion_logs)
+
+
+def clear_conversion_logs() -> None:
+    """Clear recorded session stream/FFmpeg diagnostic logs."""
+    with _conversion_logs_lock:
+        _conversion_logs.clear()
 
 
 def record_last_tool_error(tool: str, reason: str) -> str:
@@ -238,6 +289,7 @@ class DiagnosticsInfo:
     deno: ToolStatus
     ffmpeg: ToolStatus
     last_error: Optional[str] = None
+    recent_logs: tuple[str, ...] = ()
 
     def to_report_text(self, *, redact_home: bool = True) -> str:
         fmt = _redact_user_home if redact_home else (lambda s: s)
@@ -254,6 +306,11 @@ class DiagnosticsInfo:
         ]
         if self.last_error:
             lines.extend(["", "Last Tool Error:", f"  {fmt(self.last_error)}"])
+        if self.recent_logs:
+            lines.append("")
+            lines.append("Recent Stream / FFmpeg Logs:")
+            for entry in self.recent_logs[-12:]:
+                lines.append(f"  {fmt(entry)}")
         return "\n".join(lines)
 
 
@@ -280,6 +337,26 @@ class AudioSettings:
         return BYTES_PER_SAMPLE[self.bit_depth]
 
 
+@dataclass(frozen=True)
+class VideoSettings:
+    resolution: str = "1080p (Full HD)"
+    video_codec: str = "Best Quality (VP9/AV1 + Opus)"
+
+    def __post_init__(self) -> None:
+        if self.resolution not in MP4_RESOLUTIONS:
+            raise ValueError(f"Unsupported MP4 resolution: {self.resolution}")
+        if self.video_codec not in MP4_VIDEO_CODECS:
+            raise ValueError(f"Unsupported MP4 video codec: {self.video_codec}")
+
+    @property
+    def max_height(self) -> Optional[int]:
+        return MP4_RESOLUTIONS[self.resolution]
+
+    @property
+    def codec_mode(self) -> str:
+        return MP4_VIDEO_CODECS[self.video_codec]
+
+
 @dataclass
 class TrackItem:
     url: str
@@ -292,6 +369,7 @@ class TrackItem:
     progress: float = 0.0
     detail: str = ""
     output_path: Optional[str] = None
+    output_format: str = "wav"
     error: Optional[str] = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
 
@@ -441,6 +519,7 @@ def get_diagnostics(bin_dir: Optional[Path] = None) -> DiagnosticsInfo:
         deno=probe_tool_version("deno", tools.deno, ["--version"]),
         ffmpeg=probe_tool_version("ffmpeg", tools.ffmpeg, ["-version"]),
         last_error=get_last_tool_error(),
+        recent_logs=get_conversion_logs(),
     )
 
 
@@ -1041,6 +1120,37 @@ def _safe_ffmpeg_path_arg(path: Path) -> str:
     return resolved
 
 
+_soxr_support_cache: dict[str, bool] = {}
+_soxr_support_lock = threading.Lock()
+
+
+def detect_soxr_support(ffmpeg_exe: str) -> bool:
+    """Detect whether ffmpeg_exe supports high-precision SoX audio resampling (cached)."""
+    with _soxr_support_lock:
+        if ffmpeg_exe in _soxr_support_cache:
+            return _soxr_support_cache[ffmpeg_exe]
+
+    supported = False
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-h", "filter=aresample"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=_subprocess_creationflags(),
+        )
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        supported = bool(re.search(r"\bsoxr\b", out))
+    except Exception:
+        supported = False
+
+    with _soxr_support_lock:
+        _soxr_support_cache[ffmpeg_exe] = supported
+    return supported
+
+
 def build_ffmpeg_wav_command(
     ffmpeg_exe: str,
     input_path: Path,
@@ -1048,11 +1158,13 @@ def build_ffmpeg_wav_command(
     settings: AudioSettings,
     start_sec: Optional[float] = None,
     end_sec: Optional[float] = None,
+    *,
+    use_soxr: Optional[bool] = None,
 ) -> list[str]:
     """Construct an FFmpeg command that decodes local input audio to uncompressed PCM WAV.
 
-    Uses fast input-side seeking (-ss before -i) with -t duration so trimmed clips do not
-    decode and discard the preceding portion of long audio files.
+    Uses fast input-side seeking (-ss before -i) with -t duration and high-precision
+    SoX resampling (aresample=resampler=soxr:precision=28) when supported by ffmpeg_exe.
     """
     cmd = [
         ffmpeg_exe,
@@ -1074,9 +1186,14 @@ def build_ffmpeg_wav_command(
         clip_duration = max(0.001, end_sec - (start_sec or 0.0))
         cmd.extend(["-t", f"{clip_duration:.3f}"])
 
+    soxr_enabled = detect_soxr_support(ffmpeg_exe) if use_soxr is None else use_soxr
+
+    cmd.append("-vn")
+    if soxr_enabled:
+        cmd.extend(["-af", "aresample=resampler=soxr:precision=28"])
+
     cmd.extend(
         [
-            "-vn",
             "-acodec",
             settings.ffmpeg_codec,
             "-ar",
@@ -1117,6 +1234,7 @@ def transcode_to_wav(
         start_sec=start_sec,
         end_sec=end_sec,
     )
+    record_conversion_log(f"[ffmpeg WAV] {subprocess.list2cmdline(cmd)}")
 
     target_duration = expected_duration
     if start_sec is not None or end_sec is not None:
@@ -1185,6 +1303,357 @@ def _parse_yt_dlp_progress_line(line: str) -> Optional[tuple[float, str]]:
     return pct / 100.0, detail
 
 
+def _parse_yt_dlp_meta_line(line: str) -> Optional[str]:
+    """Parse ``YT2WAV_META:<fmt>|<res>|<fps>|<vcodec>|<acodec>|<tbr>|<abr>|<ext>`` for logs."""
+    if not line.startswith(STREAM_META_PREFIX):
+        return None
+    parts = line[len(STREAM_META_PREFIX) :].split("|")
+    while len(parts) < 8:
+        parts.append("NA")
+    fmt_id, res, fps, vcodec, acodec, tbr, abr, ext = [p.strip() or "NA" for p in parts[:8]]
+    return (
+        f"id={fmt_id}, res={res}, fps={fps}, vcodec={vcodec}, "
+        f"acodec={acodec}, tbr={tbr}k, abr={abr}k, ext={ext}"
+    )
+
+
+_h264_encoder_cache: dict[str, str] = {}
+_h264_encoder_lock = threading.Lock()
+
+
+def _probe_encoder_usable(ffmpeg_exe: str, encoder: str) -> bool:
+    """Verify an encoder actually initializes on this host (important for MediaFoundation on CI)."""
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.05",
+                "-c:v",
+                encoder,
+                "-pix_fmt",
+                "yuv420p",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=_subprocess_creationflags(),
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def detect_h264_encoder(ffmpeg_exe: str) -> str:
+    """Detect the best working H.264 encoder in ffmpeg_exe (cached).
+
+    Preference order:
+      1. libx264 (highest quality CRF 18 preset medium, when GPL FFmpeg is present)
+      2. h264_mf (Windows Media Foundation quality VBR when usable on this host)
+      3. libopenh264 (reliable LGPL software fallback everywhere)
+    """
+    with _h264_encoder_lock:
+        cached = _h264_encoder_cache.get(ffmpeg_exe)
+        if cached:
+            return cached
+
+    chosen = "libopenh264"
+    try:
+        proc = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=_subprocess_creationflags(),
+        )
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if re.search(r"\blibx264\b", out):
+            chosen = "libx264"
+        elif re.search(r"\bh264_mf\b", out) and _probe_encoder_usable(ffmpeg_exe, "h264_mf"):
+            chosen = "h264_mf"
+        elif re.search(r"\blibopenh264\b", out):
+            chosen = "libopenh264"
+    except Exception:
+        chosen = "libopenh264"
+
+    with _h264_encoder_lock:
+        _h264_encoder_cache[ffmpeg_exe] = chosen
+    return chosen
+
+
+def probe_media_codecs(
+    ffmpeg_exe: str,
+    media_path: Path,
+) -> tuple[Optional[str], Optional[str]]:
+    """Probe primary (video_codec, audio_codec) of a local media file using ffmpeg -i."""
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg_exe,
+                "-hide_banner",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+                _safe_ffmpeg_path_arg(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=_subprocess_creationflags(),
+        )
+        info = proc.stderr or ""
+    except Exception:
+        return None, None
+
+    v_match = re.search(r"Stream #\d+:\d+[^:]*: Video:\s*([A-Za-z0-9_]+)", info)
+    a_match = re.search(r"Stream #\d+:\d+[^:]*: Audio:\s*([A-Za-z0-9_]+)", info)
+    v_codec = v_match.group(1).lower() if v_match else None
+    a_codec = a_match.group(1).lower() if a_match else None
+    return v_codec, a_codec
+
+
+def build_mp4_format_selector(video_settings: VideoSettings) -> str:
+    """Build a strictly adaptive height-bounded yt-dlp -f selector without downgrading resolution.
+
+    Always prioritizes adaptive bestvideo+bestaudio up to the selected resolution cap so
+    4K / 1440p / 1080p60 videos are never silently downgraded to lower-resolution streams.
+    Codec/container preference is applied via build_mp4_format_sort() (-S) as a tie-breaker
+    AFTER resolution and frame rate.
+    """
+    if video_settings.max_height is not None:
+        h = video_settings.max_height
+        return f"bestvideo[height<={h}]+bestaudio/best[height<={h}]"
+    return "bestvideo+bestaudio/best"
+
+
+def build_mp4_format_sort(video_settings: VideoSettings) -> Optional[str]:
+    """Return yt-dlp -S format sort string, or None to use yt-dlp's native quality sort.
+
+    - Best Quality (VP9/AV1 + Opus): returns None so yt-dlp keeps its native quality
+      priority (res, fps, av01/vp9 > h264, opus > aac) without downgrading to legacy H.264/AAC.
+    - H.264 (Max Compatibility): prioritizes res & fps first, then H.264 + AAC tie-breakers.
+    """
+    if video_settings.codec_mode == "h264":
+        return "res,fps,vcodec:h264,acodec:aac,ext:mp4:m4a"
+    return None
+
+
+def _target_video_bitrate(max_height: Optional[int]) -> str:
+    """High-quality video bitrate targets when using bitrate-mode software H.264 fallback."""
+    if max_height is None or max_height >= 2160:
+        return "35000k"
+    if max_height >= 1440:
+        return "20000k"
+    if max_height >= 1080:
+        return "12000k"
+    if max_height >= 720:
+        return "6500k"
+    return "3000k"
+
+
+def build_ffmpeg_mp4_command(
+    ffmpeg_exe: str,
+    input_path: Path,
+    output_path: Path,
+    video_settings: VideoSettings,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+    *,
+    source_codecs: tuple[Optional[str], Optional[str]] = (None, None),
+    h264_encoder: Optional[str] = None,
+) -> list[str]:
+    """Construct an FFmpeg command that remuxes or transcodes a local media file to MP4.
+
+    - Lossless stream-copy (-c:v copy -c:a copy -movflags +faststart) whenever source
+      streams already satisfy the requested mode and no local re-encode trim is needed.
+    - High-quality fallback when re-encoding is required:
+        * Video: libx264 -crf 18 -preset medium (or h264_mf quality=90 / high-bitrate libopenh264)
+        * Audio: -c:a copy if already AAC (and not locally trimmed), else -c:a aac -b:a 256k
+    """
+    v_codec, a_codec = source_codecs
+    has_trim = (start_sec is not None and start_sec > 0) or (end_sec is not None)
+
+    if video_settings.codec_mode == "best":
+        can_copy_video = v_codec in MP4_REMUX_VIDEO_CODECS or (
+            v_codec is None and input_path.suffix.lower() == ".mp4"
+        )
+        can_copy_audio = a_codec in MP4_REMUX_AUDIO_CODECS or (
+            a_codec is None and input_path.suffix.lower() == ".mp4"
+        )
+    else:
+        # H.264 (Max Compatibility): copy streams that are already H.264 / AAC when not locally trimming.
+        can_copy_video = (not has_trim) and (v_codec == "h264")
+        can_copy_audio = (not has_trim) and (a_codec == "aac")
+
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+    ]
+
+    if start_sec is not None and start_sec > 0:
+        cmd.extend(["-ss", f"{start_sec:.3f}"])
+
+    cmd.extend(["-i", _safe_ffmpeg_path_arg(input_path)])
+
+    if end_sec is not None:
+        clip_duration = max(0.001, end_sec - (start_sec or 0.0))
+        cmd.extend(["-t", f"{clip_duration:.3f}"])
+
+    if can_copy_video:
+        cmd.extend(["-c:v", "copy"])
+    else:
+        encoder = h264_encoder or detect_h264_encoder(ffmpeg_exe)
+        if encoder == "libx264":
+            cmd.extend(["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p"])
+        elif encoder == "h264_mf":
+            cmd.extend(["-c:v", "h264_mf", "-rate_control", "quality", "-quality", "90", "-pix_fmt", "yuv420p"])
+        else:
+            bitrate = _target_video_bitrate(video_settings.max_height)
+            cmd.extend(["-c:v", encoder, "-b:v", bitrate, "-pix_fmt", "yuv420p"])
+
+    if can_copy_audio:
+        cmd.extend(["-c:a", "copy"])
+    else:
+        cmd.extend(["-c:a", "aac", "-b:a", "256k"])
+
+    if has_trim:
+        cmd.extend(["-avoid_negative_ts", "make_zero"])
+
+    cmd.extend(
+        [
+            "-movflags",
+            "+faststart",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            _safe_ffmpeg_path_arg(output_path),
+        ]
+    )
+    return cmd
+
+
+def transcode_to_mp4(
+    input_path: Path,
+    output_path: Path,
+    video_settings: VideoSettings,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+    expected_duration: Optional[float] = None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    ffmpeg_exe: Optional[str] = None,
+    bin_dir: Optional[Path] = None,
+) -> Path:
+    """Remux or transcode a local video/media file to MP4 with optional trimming."""
+    if cancel_event and cancel_event.is_set():
+        raise ConversionCancelled("Conversion cancelled by user.")
+
+    ffmpeg = ffmpeg_exe or get_ffmpeg_exe(bin_dir)
+    source_codecs = probe_media_codecs(ffmpeg, input_path)
+    cmd = build_ffmpeg_mp4_command(
+        ffmpeg_exe=ffmpeg,
+        input_path=input_path,
+        output_path=output_path,
+        video_settings=video_settings,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        source_codecs=source_codecs,
+    )
+    record_conversion_log(
+        f"[ffmpeg MP4] source_codecs={source_codecs} cmd={subprocess.list2cmdline(cmd)}"
+    )
+
+    target_duration = expected_duration
+    if start_sec is not None or end_sec is not None:
+        eff_start = start_sec or 0.0
+        if end_sec is not None:
+            target_duration = max(0.1, end_sec - eff_start)
+        elif expected_duration is not None:
+            target_duration = max(0.1, expected_duration - eff_start)
+
+    def handle_stdout(raw_line: str) -> None:
+        line = raw_line.strip()
+        if line.startswith("out_time_us=") and target_duration and target_duration > 0:
+            val = line.split("=", 1)[1]
+            if val.isdigit():
+                elapsed_sec = int(val) / 1_000_000.0
+                ratio = min(0.99, max(0.0, elapsed_sec / target_duration))
+                if progress_callback:
+                    progress_callback(ratio, f"Processing MP4 {int(ratio * 100)}%")
+        elif line == "progress=end":
+            if progress_callback:
+                progress_callback(1.0, "Finalizing MP4...")
+
+    try:
+        return_code, stderr_output = _run_streaming_process(
+            cmd,
+            cwd=input_path.parent,
+            on_stdout_line=handle_stdout,
+            cancel_event=cancel_event,
+        )
+        if return_code != 0:
+            msg = f"FFmpeg MP4 failed (exit {return_code}): {stderr_output.strip() or 'no stderr output'}"
+            record_last_tool_error("ffmpeg", msg)
+            raise RuntimeError(msg)
+        if not output_path.exists() or output_path.stat().st_size <= 256:
+            msg = "FFmpeg completed but produced an empty or invalid MP4 file."
+            record_last_tool_error("ffmpeg", msg)
+            raise RuntimeError(msg)
+        return output_path
+    except Exception:
+        if output_path.exists():
+            try:
+                output_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def estimate_mp4_bytes(
+    duration_sec: Optional[float],
+    video_settings: VideoSettings,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+) -> Optional[int]:
+    """Estimate MP4 output size in bytes for disk-space pre-checking."""
+    eff_start = start_sec or 0.0
+    if end_sec is not None:
+        eff_duration = max(0.0, end_sec - eff_start)
+    elif duration_sec is not None and math.isfinite(duration_sec) and duration_sec > 0:
+        eff_duration = max(0.0, duration_sec - eff_start)
+    else:
+        return None
+    h = video_settings.max_height
+    if h is None or h >= 2160:
+        kbps = 16000
+    elif h >= 1440:
+        kbps = 10000
+    elif h >= 1080:
+        kbps = 5500
+    elif h >= 720:
+        kbps = 3200
+    else:
+        kbps = 1800
+    return int(eff_duration * (kbps * 1000 / 8)) + 65536
+
+
 def estimate_wav_bytes(
     duration_sec: Optional[float],
     settings: AudioSettings,
@@ -1229,11 +1698,28 @@ def convert_track(
     cancel_event: Optional[threading.Event] = None,
     bin_dir: Optional[Path] = None,
     limits: Optional[ConversionLimits] = None,
+    *,
+    output_format: str = "wav",
+    video_settings: Optional[VideoSettings] = None,
 ) -> Path:
-    """Download best audio stream using bundled yt-dlp.exe + deno.exe and convert via ffmpeg.exe.
+    """Download and convert a YouTube track to WAV audio or MP4 video.
 
     status_callback receives (status_label, overall_progress_0_to_1, detail_text).
     """
+    fmt = output_format.strip().lower() if isinstance(output_format, str) else "wav"
+    if fmt == "mp4":
+        return convert_track_mp4(
+            track=track,
+            output_dir=output_dir,
+            video_settings=video_settings or VideoSettings(),
+            status_callback=status_callback,
+            cancel_event=cancel_event,
+            bin_dir=bin_dir,
+            limits=limits,
+        )
+    if fmt != "wav":
+        raise ValueError(f"Unsupported output format: {output_format}")
+
     if cancel_event and cancel_event.is_set():
         raise ConversionCancelled("Cancelled before starting.")
 
@@ -1276,7 +1762,7 @@ def convert_track(
         dl_cmd = [
             *base_cmd,
             "-f",
-            "bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
+            "bestaudio/best",
             "--no-playlist",
             "--no-warnings",
             "--no-cache-dir",
@@ -1288,6 +1774,8 @@ def convert_track(
             "3",
             "--fragment-retries",
             "3",
+            "--print",
+            STREAM_META_PRINT_TEMPLATE,
             "--newline",
             "--progress",
             "--progress-template",
@@ -1302,7 +1790,12 @@ def convert_track(
         dl_cmd.extend(["--", safe_url])
 
         def on_dl_stdout(raw_line: str) -> None:
-            parsed = _parse_yt_dlp_progress_line(raw_line.strip())
+            stripped = raw_line.strip()
+            meta = _parse_yt_dlp_meta_line(stripped)
+            if meta is not None:
+                record_conversion_log(f"[yt-dlp WAV] '{track.title[:60]}' -> {meta}")
+                return
+            parsed = _parse_yt_dlp_progress_line(stripped)
             if parsed is not None:
                 dl_ratio, detail = parsed
                 emit("Downloading", 0.05 + dl_ratio * 0.60, detail)
@@ -1387,5 +1880,245 @@ def convert_track(
             record_last_tool_error("ffmpeg", msg)
             raise RuntimeError(msg)
 
+        track.output_format = "wav"
+        emit("Done", 1.0, final_path.name, force=True)
+        return final_path
+
+
+def convert_track_mp4(
+    track: TrackItem,
+    output_dir: Path,
+    video_settings: VideoSettings,
+    status_callback: Optional[Callable[[str, float, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    bin_dir: Optional[Path] = None,
+    limits: Optional[ConversionLimits] = None,
+) -> Path:
+    """Download best matching video+audio stream and produce a compatible MP4 file.
+
+    Prefers native H.264 + AAC streams so FFmpeg can fast-remux without CPU re-encoding.
+    Uses --download-sections for trimmed clips when supported, falling back cleanly to
+    local input-side seeking (-ss before -i) if needed.
+    """
+    if cancel_event and cancel_event.is_set():
+        raise ConversionCancelled("Cancelled before starting.")
+
+    active_limits = limits or ConversionLimits()
+    safe_url = validate_url(track.url)
+    tools = resolve_tool_paths(bin_dir)
+    base_cmd = build_yt_dlp_base_args(tools)
+    start_sec, end_sec = validate_trim_range(track.trim_start, track.trim_end, track.duration)
+    has_trim = (start_sec is not None and start_sec > 0) or (end_sec is not None)
+
+    est_bytes = estimate_mp4_bytes(track.duration, video_settings, start_sec, end_sec)
+    check_sufficient_disk_space(
+        output_dir, est_bytes, headroom_bytes=active_limits.min_free_disk_headroom_bytes
+    )
+
+    last_emit_status = ""
+    last_emit_ts = 0.0
+
+    def emit(status: str, progress: float, detail: str = "", *, force: bool = False) -> None:
+        nonlocal last_emit_status, last_emit_ts
+        if not status_callback:
+            return
+        now = time.monotonic()
+        if (
+            not force
+            and status == last_emit_status
+            and progress < 1.0
+            and (now - last_emit_ts) < MIN_PROGRESS_INTERVAL_S
+        ):
+            return
+        last_emit_status = status
+        last_emit_ts = now
+        status_callback(status, progress, detail)
+
+    emit("Downloading", 0.02, f"Fetching {video_settings.resolution} video...", force=True)
+
+    fmt_selector = build_mp4_format_selector(video_settings)
+    fmt_sort = build_mp4_format_sort(video_settings)
+
+    with tempfile.TemporaryDirectory(prefix="yt2mp4_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        out_template = str(tmp_path / "source.%(ext)s")
+
+        def _build_dl_cmd(*, use_sections: bool) -> list[str]:
+            cmd = [
+                *base_cmd,
+                "-f",
+                fmt_selector,
+            ]
+            if fmt_sort:
+                cmd.extend(["-S", fmt_sort])
+            cmd.extend(
+                [
+                    "--merge-output-format",
+                    "mp4",
+                    "--no-playlist",
+                    "--no-warnings",
+                    "--no-cache-dir",
+                    "--concurrent-fragments",
+                    "4",
+                    "--socket-timeout",
+                    "15",
+                    "--retries",
+                    "3",
+                    "--fragment-retries",
+                    "3",
+                    "--print",
+                    STREAM_META_PRINT_TEMPLATE,
+                    "--newline",
+                    "--progress",
+                    "--progress-template",
+                    f"download:{PROGRESS_PREFIX}%(progress._percent_str)s|%(progress._speed_str)s",
+                    "-o",
+                    out_template,
+                ]
+            )
+            if use_sections:
+                s_val = f"{start_sec or 0.0:.3f}"
+                e_val = f"{end_sec:.3f}" if end_sec is not None else "inf"
+                cmd.extend(["--download-sections", f"*{s_val}-{e_val}"])
+            if not active_limits.allow_live_streams:
+                cmd.extend(["--match-filter", "!is_live & !is_upcoming"])
+            if active_limits.max_filesize:
+                cmd.extend(["--max-filesize", active_limits.max_filesize])
+            cmd.extend(["--", safe_url])
+            return cmd
+
+        def on_dl_stdout(raw_line: str) -> None:
+            stripped = raw_line.strip()
+            meta = _parse_yt_dlp_meta_line(stripped)
+            if meta is not None:
+                record_conversion_log(
+                    f"[yt-dlp MP4 {video_settings.resolution}] '{track.title[:60]}' -> {meta}"
+                )
+                return
+            parsed = _parse_yt_dlp_progress_line(stripped)
+            if parsed is not None:
+                dl_ratio, detail = parsed
+                emit("Downloading", 0.05 + dl_ratio * 0.60, detail)
+
+        def _find_downloaded() -> Optional[Path]:
+            files = [
+                p
+                for p in tmp_path.iterdir()
+                if p.is_file() and not p.name.endswith((".part", ".ytdl"))
+            ]
+            if not files:
+                return None
+            # Prefer merged .mp4 if present, else largest media file
+            mp4s = [p for p in files if p.suffix.lower() == ".mp4"]
+            pool = mp4s or files
+            return max(pool, key=lambda p: p.stat().st_size)
+
+        trimmed_during_download = False
+        downloaded_file: Optional[Path] = None
+        last_rc = 0
+        last_stderr = ""
+
+        if has_trim:
+            last_rc, last_stderr = _run_streaming_process(
+                _build_dl_cmd(use_sections=True),
+                cwd=tmp_path,
+                on_stdout_line=on_dl_stdout,
+                cancel_event=cancel_event,
+            )
+            if last_rc == 0:
+                downloaded_file = _find_downloaded()
+                if downloaded_file is not None and downloaded_file.stat().st_size > 256:
+                    trimmed_during_download = True
+                else:
+                    downloaded_file = None
+
+            if downloaded_file is None and not (cancel_event and cancel_event.is_set()):
+                # Fallback to full download + local input-side seek trim
+                for leftover in list(tmp_path.iterdir()):
+                    if leftover.is_file():
+                        try:
+                            leftover.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+
+        if downloaded_file is None:
+            last_rc, last_stderr = _run_streaming_process(
+                _build_dl_cmd(use_sections=False),
+                cwd=tmp_path,
+                on_stdout_line=on_dl_stdout,
+                cancel_event=cancel_event,
+            )
+            if last_rc != 0:
+                err_lines = [ln.strip() for ln in last_stderr.splitlines() if ln.strip()]
+                err_summary = err_lines[-1] if err_lines else f"yt-dlp exited with code {last_rc}"
+                record_last_tool_error("yt-dlp", "\n".join(err_lines[-6:]) or err_summary)
+                raise RuntimeError(err_summary)
+            downloaded_file = _find_downloaded()
+
+        if downloaded_file is None:
+            msg = "No video stream downloaded (video may be a live stream, filtered out, or exceed max filesize)."
+            record_last_tool_error("yt-dlp", msg)
+            raise RuntimeError(msg)
+
+        if cancel_event and cancel_event.is_set():
+            raise ConversionCancelled("Cancelled after download.")
+
+        stem = sanitize_filename(track.title, max_length=120)
+        if start_sec is not None or end_sec is not None:
+            s_tag = format_duration(start_sec or 0.0).replace(":", "-")
+            e_tag = format_duration(end_sec).replace(":", "-") if end_sec is not None else "end"
+            stem = sanitize_filename(f"{stem} [{s_tag}_to_{e_tag}]", max_length=150)
+
+        emit(
+            "Converting",
+            0.70,
+            f"Preparing MP4 ({video_settings.video_codec})...",
+            force=True,
+        )
+
+        def on_ffmpeg_progress(ratio: float, detail: str) -> None:
+            emit("Converting", 0.70 + ratio * 0.29, detail)
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        staged_mp4 = output_dir / f".youwav_tmp_{uuid.uuid4().hex}.mp4"
+        _verify_path_within_dir(output_dir, staged_mp4)
+        try:
+            transcode_to_mp4(
+                input_path=downloaded_file,
+                output_path=staged_mp4,
+                video_settings=video_settings,
+                start_sec=None if trimmed_during_download else start_sec,
+                end_sec=None if trimmed_during_download else end_sec,
+                expected_duration=(
+                    max(0.1, (end_sec or track.duration or 1.0) - (start_sec or 0.0))
+                    if trimmed_during_download
+                    else track.duration
+                ),
+                progress_callback=on_ffmpeg_progress,
+                cancel_event=cancel_event,
+                ffmpeg_exe=str(tools.ffmpeg),
+            )
+
+            final_path = reserve_unique_output_path(output_dir, stem, ".mp4")
+            try:
+                os.replace(str(staged_mp4), str(final_path))
+            except Exception:
+                try:
+                    final_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        finally:
+            try:
+                staged_mp4.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        if not final_path.is_file() or final_path.stat().st_size <= 256:
+            msg = f"Expected MP4 output was not created or is empty: {final_path.name}"
+            record_last_tool_error("ffmpeg", msg)
+            raise RuntimeError(msg)
+
+        track.output_format = "mp4"
         emit("Done", 1.0, final_path.name, force=True)
         return final_path

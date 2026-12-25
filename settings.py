@@ -10,19 +10,39 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from converter import BIT_DEPTHS, SAMPLE_RATES, get_default_output_dir
+from converter import (
+    BIT_DEPTHS,
+    MP4_RESOLUTIONS,
+    MP4_VIDEO_CODECS,
+    OUTPUT_FORMATS,
+    SAMPLE_RATES,
+    get_default_output_dir,
+)
 from version import APP_NAME
 
 VALID_THEMES = ("dark", "light", "system")
 DEFAULT_THEME = "dark"
+DEFAULT_OUTPUT_FORMAT = "wav"
 DEFAULT_SAMPLE_RATE = "48 kHz (Studio)"
 DEFAULT_BIT_DEPTH = "24-bit PCM"
+DEFAULT_MP4_RESOLUTION = "1080p (Full HD)"
+DEFAULT_MP4_VIDEO_CODEC = "Best Quality (VP9/AV1 + Opus)"
 MAX_SETTINGS_BYTES = 65_536
+
+_LEGACY_MP4_CODEC_MAP = {
+    "Fast Remux (Copy if MP4)": "Best Quality (VP9/AV1 + Opus)",
+    "H.264 (Compatible)": "H.264 (Max Compatibility)",
+}
 
 _THEME_TO_LABEL = {
     "dark": "Dark",
     "light": "Light",
     "system": "System",
+}
+
+_FORMAT_TO_LABEL = {
+    "wav": "WAV",
+    "mp4": "MP4",
 }
 
 
@@ -60,21 +80,45 @@ def theme_to_ui_label(theme: str) -> str:
     return _THEME_TO_LABEL[normalize_theme(theme)]
 
 
+def normalize_output_format(value: Any, *, default: str = DEFAULT_OUTPUT_FORMAT) -> str:
+    """Normalize an output format string to 'wav' or 'mp4'."""
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in OUTPUT_FORMATS:
+            return cleaned
+    return default
+
+
+def format_to_ui_label(fmt: str) -> str:
+    """Convert normalized output format ('wav'|'mp4') to UI label ('WAV'|'MP4')."""
+    return _FORMAT_TO_LABEL[normalize_output_format(fmt)]
+
+
 @dataclass
 class UserSettings:
     """Persisted user preferences shared cleanly in settings.json."""
 
     theme: str = DEFAULT_THEME
+    output_format: str = DEFAULT_OUTPUT_FORMAT
     output_dir: str = ""
     sample_rate: str = DEFAULT_SAMPLE_RATE
     bit_depth: str = DEFAULT_BIT_DEPTH
+    mp4_resolution: str = DEFAULT_MP4_RESOLUTION
+    mp4_video_codec: str = DEFAULT_MP4_VIDEO_CODEC
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "theme": normalize_theme(self.theme),
+            "output_format": normalize_output_format(self.output_format),
             "output_dir": self.output_dir or str(get_default_output_dir()),
             "sample_rate": self.sample_rate if self.sample_rate in SAMPLE_RATES else DEFAULT_SAMPLE_RATE,
             "bit_depth": self.bit_depth if self.bit_depth in BIT_DEPTHS else DEFAULT_BIT_DEPTH,
+            "mp4_resolution": (
+                self.mp4_resolution if self.mp4_resolution in MP4_RESOLUTIONS else DEFAULT_MP4_RESOLUTION
+            ),
+            "mp4_video_codec": (
+                self.mp4_video_codec if self.mp4_video_codec in MP4_VIDEO_CODECS else DEFAULT_MP4_VIDEO_CODEC
+            ),
         }
 
 
@@ -82,9 +126,12 @@ def default_settings() -> UserSettings:
     """Return a fresh UserSettings populated with safe defaults."""
     return UserSettings(
         theme=DEFAULT_THEME,
+        output_format=DEFAULT_OUTPUT_FORMAT,
         output_dir=str(get_default_output_dir()),
         sample_rate=DEFAULT_SAMPLE_RATE,
         bit_depth=DEFAULT_BIT_DEPTH,
+        mp4_resolution=DEFAULT_MP4_RESOLUTION,
+        mp4_video_codec=DEFAULT_MP4_VIDEO_CODEC,
     )
 
 
@@ -112,6 +159,9 @@ def load_settings(path: Optional[Path] = None) -> UserSettings:
         return defaults
 
     theme = normalize_theme(data.get("theme"), default=defaults.theme)
+    output_format = normalize_output_format(
+        data.get("output_format"), default=defaults.output_format
+    )
 
     raw_out = data.get("output_dir")
     if (
@@ -130,11 +180,26 @@ def load_settings(path: Optional[Path] = None) -> UserSettings:
     raw_bd = data.get("bit_depth")
     bit_depth = raw_bd if isinstance(raw_bd, str) and raw_bd in BIT_DEPTHS else defaults.bit_depth
 
+    raw_res = data.get("mp4_resolution")
+    mp4_resolution = (
+        raw_res if isinstance(raw_res, str) and raw_res in MP4_RESOLUTIONS else defaults.mp4_resolution
+    )
+
+    raw_vc = data.get("mp4_video_codec")
+    if isinstance(raw_vc, str):
+        raw_vc = _LEGACY_MP4_CODEC_MAP.get(raw_vc, raw_vc)
+    mp4_video_codec = (
+        raw_vc if isinstance(raw_vc, str) and raw_vc in MP4_VIDEO_CODECS else defaults.mp4_video_codec
+    )
+
     return UserSettings(
         theme=theme,
+        output_format=output_format,
         output_dir=output_dir,
         sample_rate=sample_rate,
         bit_depth=bit_depth,
+        mp4_resolution=mp4_resolution,
+        mp4_video_codec=mp4_video_codec,
     )
 
 

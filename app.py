@@ -21,12 +21,15 @@ from converter import (
     BIT_DEPTHS,
     MAX_URLS_PER_BATCH,
     MIN_PROGRESS_INTERVAL_S,
+    MP4_RESOLUTIONS,
+    MP4_VIDEO_CODECS,
     SAMPLE_RATES,
     AudioSettings,
     ConversionCancelled,
     ConversionLimits,
     DiagnosticsInfo,
     TrackItem,
+    VideoSettings,
     _redact_user_home,
     convert_track,
     extract_urls_from_text,
@@ -44,8 +47,10 @@ from converter import (
 )
 from settings import (
     UserSettings,
+    format_to_ui_label,
     get_settings_path,
     load_settings,
+    normalize_output_format,
     normalize_theme,
     save_settings,
     theme_to_ui_label,
@@ -229,21 +234,34 @@ class _Tooltip:
             self._tip = None
 
 
-def format_output_metadata(output_path: Optional[str]) -> str:
-    """Return concise completed-file metadata (e.g. '48.2 MB · WAV') without duplicating title."""
+def format_output_metadata(
+    output_path: Optional[str],
+    output_format: Optional[str] = None,
+) -> str:
+    """Return concise completed-file metadata (e.g. '48.2 MB · WAV' or '124.5 MB · MP4')."""
+    ext_label = ""
+    if output_path:
+        suffix = Path(output_path).suffix.lower()
+        if suffix == ".mp4":
+            ext_label = "MP4"
+        elif suffix == ".wav":
+            ext_label = "WAV"
+    if not ext_label:
+        ext_label = format_to_ui_label(output_format or "wav")
+
     if not output_path:
-        return "WAV"
+        return ext_label
     try:
         size = Path(output_path).stat().st_size
     except OSError:
-        return "WAV"
+        return ext_label
     if size >= 1024 * 1024:
-        return f"{size / (1024 * 1024):.1f} MB · WAV"
+        return f"{size / (1024 * 1024):.1f} MB · {ext_label}"
     if size >= 1024:
-        return f"{size / 1024:.0f} KB · WAV"
+        return f"{size / 1024:.0f} KB · {ext_label}"
     if size > 0:
-        return f"{size} B · WAV"
-    return "WAV"
+        return f"{size} B · {ext_label}"
+    return ext_label
 
 
 def format_trim_summary(start: str, end: str) -> str:
@@ -383,6 +401,99 @@ class ThemeSegmentedControl(ctk.CTkFrame):
                     fg_color="transparent",
                     hover_color=("#EEF2F6", "#1F242D"),
                     text_color=TEXT_MUTED,
+                )
+
+
+class FormatSegmentedControl(ctk.CTkFrame):
+    """Compact icon-enabled segmented toggle for WAV / MP4 output format selection."""
+
+    def __init__(
+        self,
+        master: ctk.CTkBaseClass,
+        icons: IconSet,
+        command: Callable[[str], None],
+    ) -> None:
+        super().__init__(
+            master,
+            corner_radius=9,
+            border_width=1,
+            border_color=BTN_SEC_BORDER,
+            fg_color=CARD_BG,
+        )
+        self._values = ["WAV", "MP4"]
+        self._icons = icons
+        self._command = command
+        self._current = "WAV"
+        self._enabled = True
+        self._buttons: dict[str, ctk.CTkButton] = {}
+
+        for idx, label in enumerate(self._values):
+            btn = ctk.CTkButton(
+                self,
+                text=label,
+                image=icons.waveform_active if label == "WAV" else icons.video_muted,
+                compound="left",
+                width=68,
+                height=26,
+                corner_radius=6,
+                border_width=0,
+                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+                command=lambda m=label: self._select(m),
+            )
+            btn.grid(row=0, column=idx, padx=2, pady=2)
+            self._buttons[label] = btn
+
+        self._refresh_styles()
+
+    def _select(self, mode: str) -> None:
+        if not self._enabled or mode == self._current:
+            return
+        self.set(mode)
+        self._command(mode)
+
+    def set(self, value: str) -> None:
+        upper = value.strip().upper()
+        if upper in self._buttons:
+            self._current = upper
+            self._refresh_styles()
+
+    def get(self) -> str:
+        return self._current
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = enabled
+        state = "normal" if enabled else "disabled"
+        for btn in self._buttons.values():
+            btn.configure(state=state)
+
+    def cget(self, attribute_name: str):
+        if attribute_name == "values":
+            return list(self._values)
+        return super().cget(attribute_name)
+
+    def _refresh_styles(self) -> None:
+        active_icons = {
+            "WAV": self._icons.waveform_active,
+            "MP4": self._icons.video_active,
+        }
+        muted_icons = {
+            "WAV": self._icons.waveform_muted,
+            "MP4": self._icons.video_muted,
+        }
+        for mode, btn in self._buttons.items():
+            if mode == self._current:
+                btn.configure(
+                    fg_color=("#E2E8F0", "#2A313C"),
+                    hover_color=("#D8DEE4", "#323A46"),
+                    text_color=TEXT_PRIMARY,
+                    image=active_icons[mode],
+                )
+            else:
+                btn.configure(
+                    fg_color="transparent",
+                    hover_color=("#EEF2F6", "#1F242D"),
+                    text_color=TEXT_MUTED,
+                    image=muted_icons[mode],
                 )
 
 
@@ -746,11 +857,17 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
             path_lbl.configure(text=str(tool.path))
 
         if not self._custom_log_active:
+            sections: list[str] = []
             if info.last_error:
-                self._set_log_text(f"Last yt-dlp / FFmpeg Error:\n{info.last_error}")
+                sections.append(f"Last yt-dlp / FFmpeg Error:\n{info.last_error}")
+            if info.recent_logs:
+                recent_block = "\n".join(info.recent_logs[-8:])
+                sections.append(f"Recent Stream & FFmpeg Logs:\n{recent_block}")
+            if sections:
+                self._set_log_text("\n\n".join(sections))
             else:
                 self._set_log_text(
-                    "No tool errors recorded in this session.\n"
+                    "No tool errors or conversions recorded in this session.\n"
                     "Bundled binaries are resolved explicitly from bin/ without relying on system PATH."
                 )
 
@@ -851,18 +968,33 @@ class TrackRow(ctk.CTkFrame):
         )
         self.title_label.grid(row=0, column=0, sticky="ew")
 
+        subtitle_row = ctk.CTkFrame(meta_frame, fg_color="transparent")
+        subtitle_row.grid(row=1, column=0, sticky="ew", pady=(2, 0))
+
+        self.format_badge_label = ctk.CTkLabel(
+            subtitle_row,
+            text=format_to_ui_label(track.output_format),
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            fg_color=("#E8EEF5", "#21262D"),
+            text_color=TEXT_LABEL,
+            corner_radius=5,
+            padx=6,
+            pady=1,
+        )
+        self.format_badge_label.grid(row=0, column=0, padx=(0, 8), sticky="w")
+
         subtitle_parts = []
         if track.channel:
             subtitle_parts.append(track.channel)
         subtitle_parts.append(f"Duration: {format_duration(track.duration)}")
         self.meta_label = ctk.CTkLabel(
-            meta_frame,
+            subtitle_row,
             text="  •  ".join(subtitle_parts),
             font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED,
             anchor="w",
         )
-        self.meta_label.grid(row=1, column=0, sticky="ew")
+        self.meta_label.grid(row=0, column=1, sticky="w")
 
         # Trim container: editable entries while queued, static read-only label when Done
         trim_container = ctk.CTkFrame(top_frame, fg_color="transparent")
@@ -1020,6 +1152,11 @@ class TrackRow(ctk.CTkFrame):
             self.end_entry.insert(0, end)
         self.sync_trim_to_track()
 
+    def set_format_badge(self, fmt: str) -> None:
+        normalized = normalize_output_format(fmt)
+        self.track.output_format = normalized
+        self.format_badge_label.configure(text=format_to_ui_label(normalized))
+
     def set_locked(self, locked: bool) -> None:
         if self.track.status == "Done":
             self.start_entry.configure(state="disabled")
@@ -1049,7 +1186,16 @@ class TrackRow(ctk.CTkFrame):
 
         if status == "Done":
             self.sync_trim_to_track()
-            meta_text = format_output_metadata(self.track.output_path)
+            if self.track.output_path:
+                suffix = Path(self.track.output_path).suffix.lower()
+                if suffix == ".mp4":
+                    self.set_format_badge("mp4")
+                elif suffix == ".wav":
+                    self.set_format_badge("wav")
+            meta_text = format_output_metadata(
+                self.track.output_path,
+                output_format=self.track.output_format,
+            )
             self.track.detail = meta_text
             self.detail_label.configure(text=meta_text, text_color=TEXT_MUTED)
             set_progress_bar(self.progress_bar, 1.0, active_color=DONE_PROGRESS_COLOR)
@@ -1137,8 +1283,13 @@ class YouTubeToWavApp(ctk.CTk):
             value=self._settings.output_dir or str(get_default_output_dir())
         )
         self.expand_playlists_var = tk.BooleanVar(value=False)
+        self.output_format_var = tk.StringVar(
+            value=normalize_output_format(self._settings.output_format)
+        )
         self.sample_rate_var = tk.StringVar(value=self._settings.sample_rate)
         self.bit_depth_var = tk.StringVar(value=self._settings.bit_depth)
+        self.mp4_resolution_var = tk.StringVar(value=self._settings.mp4_resolution)
+        self.mp4_video_codec_var = tk.StringVar(value=self._settings.mp4_video_codec)
 
         self._apply_window_icon()
         self.after(250, self._apply_window_icon)
@@ -1366,10 +1517,11 @@ class YouTubeToWavApp(ctk.CTk):
             fg_color=CARD_BG,
         )
         settings_card.grid(row=2, column=0, sticky="ew", padx=22, pady=(0, 12))
-        settings_card.grid_columnconfigure((0, 1, 2), weight=1)
+        settings_card.grid_columnconfigure((0, 1, 2), weight=1, uniform="settings_cols")
 
         settings_hdr = ctk.CTkFrame(settings_card, fg_color="transparent")
         settings_hdr.grid(row=0, column=0, columnspan=3, sticky="ew", padx=16, pady=(14, 10))
+        settings_hdr.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
             settings_hdr,
@@ -1384,14 +1536,22 @@ class YouTubeToWavApp(ctk.CTk):
             text_color=TEXT_PRIMARY,
         ).grid(row=0, column=1, sticky="w")
 
-        # Row 1: Sample Rate | Bit Depth | Default Trim
+        self.format_menu = FormatSegmentedControl(
+            settings_hdr,
+            icons=self.icons,
+            command=self._change_output_format,
+        )
+        self.format_menu.set(format_to_ui_label(self.output_format_var.get()))
+        self.format_menu.grid(row=0, column=2, sticky="e")
+
+        # Row 1 (WAV mode): Sample Rate | Bit Depth | Default Trim
         # Sample Rate (bordered dark neutral dropdown with leading waveform icon)
-        sr_col = ctk.CTkFrame(settings_card, fg_color="transparent")
-        sr_col.grid(row=1, column=0, sticky="ew", padx=(16, 10), pady=(0, 10))
-        sr_col.grid_columnconfigure(0, weight=1)
+        self._sr_col = ctk.CTkFrame(settings_card, fg_color="transparent")
+        self._sr_col.grid(row=1, column=0, sticky="ew", padx=(16, 10), pady=(0, 10))
+        self._sr_col.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
-            sr_col,
+            self._sr_col,
             text="Sample Rate",
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             text_color=TEXT_LABEL,
@@ -1399,7 +1559,7 @@ class YouTubeToWavApp(ctk.CTk):
         ).grid(row=0, column=0, sticky="w", pady=(0, 5))
 
         sr_shell = ctk.CTkFrame(
-            sr_col,
+            self._sr_col,
             height=34,
             corner_radius=8,
             border_width=1,
@@ -1435,12 +1595,12 @@ class YouTubeToWavApp(ctk.CTk):
         self.sr_menu.grid(row=0, column=1, sticky="ew", padx=(0, 2), pady=2)
 
         # Bit Depth (bordered dark neutral dropdown)
-        bd_col = ctk.CTkFrame(settings_card, fg_color="transparent")
-        bd_col.grid(row=1, column=1, sticky="ew", padx=10, pady=(0, 10))
-        bd_col.grid_columnconfigure(0, weight=1)
+        self._bd_col = ctk.CTkFrame(settings_card, fg_color="transparent")
+        self._bd_col.grid(row=1, column=1, sticky="ew", padx=10, pady=(0, 10))
+        self._bd_col.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
-            bd_col,
+            self._bd_col,
             text="Bit Depth",
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             text_color=TEXT_LABEL,
@@ -1448,7 +1608,7 @@ class YouTubeToWavApp(ctk.CTk):
         ).grid(row=0, column=0, sticky="w", pady=(0, 5))
 
         bd_shell = ctk.CTkFrame(
-            bd_col,
+            self._bd_col,
             height=34,
             corner_radius=8,
             border_width=1,
@@ -1476,6 +1636,99 @@ class YouTubeToWavApp(ctk.CTk):
             command=self._on_bit_depth_change,
         )
         self.bd_menu.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
+
+        # Row 1 (MP4 mode): Resolution | Video Codec (swapped into columns 0 & 1 cleanly)
+        self._res_col = ctk.CTkFrame(settings_card, fg_color="transparent")
+        self._res_col.grid(row=1, column=0, sticky="ew", padx=(16, 10), pady=(0, 10))
+        self._res_col.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            self._res_col,
+            text="Resolution",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            text_color=TEXT_LABEL,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w", pady=(0, 5))
+
+        res_shell = ctk.CTkFrame(
+            self._res_col,
+            height=34,
+            corner_radius=8,
+            border_width=1,
+            border_color=INPUT_BORDER,
+            fg_color=INPUT_BG,
+        )
+        res_shell.grid(row=1, column=0, sticky="ew")
+        res_shell.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            res_shell,
+            text="",
+            image=self.icons.video_muted,
+        ).grid(row=0, column=0, padx=(10, 4), pady=4)
+
+        self.res_menu = MutedChevronOptionMenu(
+            res_shell,
+            values=list(MP4_RESOLUTIONS.keys()),
+            variable=self.mp4_resolution_var,
+            height=30,
+            corner_radius=6,
+            fg_color=INPUT_BG,
+            button_color=INPUT_BG,
+            button_hover_color=BTN_SEC_HOVER,
+            dropdown_fg_color=CARD_BG,
+            dropdown_hover_color=BTN_SEC_HOVER,
+            dropdown_text_color=TEXT_PRIMARY,
+            text_color=TEXT_PRIMARY,
+            arrow_color=CHEVRON_COLOR,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=self._on_mp4_resolution_change,
+        )
+        self.res_menu.grid(row=0, column=1, sticky="ew", padx=(0, 2), pady=2)
+
+        self._codec_col = ctk.CTkFrame(settings_card, fg_color="transparent")
+        self._codec_col.grid(row=1, column=1, sticky="ew", padx=10, pady=(0, 10))
+        self._codec_col.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            self._codec_col,
+            text="Video Codec",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            text_color=TEXT_LABEL,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w", pady=(0, 5))
+
+        codec_shell = ctk.CTkFrame(
+            self._codec_col,
+            height=34,
+            corner_radius=8,
+            border_width=1,
+            border_color=INPUT_BORDER,
+            fg_color=INPUT_BG,
+        )
+        codec_shell.grid(row=1, column=0, sticky="ew")
+        codec_shell.grid_columnconfigure(0, weight=1)
+
+        self.codec_menu = MutedChevronOptionMenu(
+            codec_shell,
+            values=list(MP4_VIDEO_CODECS.keys()),
+            variable=self.mp4_video_codec_var,
+            height=30,
+            corner_radius=6,
+            fg_color=INPUT_BG,
+            button_color=INPUT_BG,
+            button_hover_color=BTN_SEC_HOVER,
+            dropdown_fg_color=CARD_BG,
+            dropdown_hover_color=BTN_SEC_HOVER,
+            dropdown_text_color=TEXT_PRIMARY,
+            text_color=TEXT_PRIMARY,
+            arrow_color=CHEVRON_COLOR,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=self._on_mp4_codec_change,
+        )
+        self.codec_menu.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
+
+        self._apply_format_row_visibility()
 
         # Default Trim
         trim_col = ctk.CTkFrame(settings_card, fg_color="transparent")
@@ -1661,7 +1914,7 @@ class YouTubeToWavApp(ctk.CTk):
 
         self.queue_title_label = ctk.CTkLabel(
             q_left,
-            text="0 tracks",
+            text="0 items",
             font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED,
             fg_color=INPUT_BG,
@@ -1688,7 +1941,7 @@ class YouTubeToWavApp(ctk.CTk):
             command=self._apply_default_trim_to_queue,
         )
         self.apply_trim_btn.grid(row=0, column=0, padx=(0, 4))
-        _Tooltip(self.apply_trim_btn, "Apply default start/end trim to all queued tracks.")
+        _Tooltip(self.apply_trim_btn, "Apply default start/end trim to all queued items.")
 
         self.clear_done_btn = ctk.CTkButton(
             q_actions,
@@ -1747,12 +2000,13 @@ class YouTubeToWavApp(ctk.CTk):
             image=self.icons.empty_queue,
         ).grid(row=0, column=0, pady=(0, 6))
 
-        ctk.CTkLabel(
+        self.empty_heading_label = ctk.CTkLabel(
             self.empty_label,
-            text="No tracks in queue yet",
+            text="No items in queue yet",
             font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             text_color=TEXT_PRIMARY,
-        ).grid(row=1, column=0, pady=(0, 3))
+        )
+        self.empty_heading_label.grid(row=1, column=0, pady=(0, 3))
 
         ctk.CTkLabel(
             self.empty_label,
@@ -1961,7 +2215,7 @@ class YouTubeToWavApp(ctk.CTk):
         pending = self._pending_track_count()
         if pending > 0:
             self._set_status(
-                f"Ready to convert {pending} {'track' if pending == 1 else 'tracks'}",
+                f"Ready to convert {pending} {'item' if pending == 1 else 'items'}",
                 color=DEFAULT_STATUS_COLOR,
                 dot="ready",
             )
@@ -1987,6 +2241,10 @@ class YouTubeToWavApp(ctk.CTk):
         pending_tracks = self._pending_track_count()
         done_tracks = self._done_track_count()
         can_convert = (not busy) and (pending_tracks > 0)
+        is_mp4 = self._current_output_format() == "mp4"
+        cta_text = "Convert Queue to MP4" if is_mp4 else "Convert Queue to WAV"
+        active_icon = self.icons.video_white if is_mp4 else self.icons.waveform_white
+        disabled_icon = self.icons.video_disabled if is_mp4 else self.icons.waveform_disabled
 
         self.add_btn.configure(
             state=idle_state,
@@ -1995,23 +2253,23 @@ class YouTubeToWavApp(ctk.CTk):
         if can_convert or self._is_converting:
             self.convert_btn.configure(
                 state="normal" if can_convert else "disabled",
-                text="Converting..." if self._is_converting else "Convert Queue to WAV",
+                text="Converting..." if self._is_converting else cta_text,
                 fg_color=PRIMARY_RED,
                 border_width=0,
                 text_color="#FFFFFF",
                 text_color_disabled="#FFFFFF",
-                image=self.icons.waveform_white,
+                image=active_icon,
             )
         else:
             self.convert_btn.configure(
                 state="disabled",
-                text="Convert Queue to WAV",
+                text=cta_text,
                 fg_color=("#E2E8F0", "#21262D"),
                 border_width=1,
                 border_color=("#CBD5E1", "#30363D"),
                 text_color=TEXT_DISABLED,
                 text_color_disabled=TEXT_DISABLED,
-                image=self.icons.waveform_disabled,
+                image=disabled_icon,
             )
 
         self.apply_trim_btn.configure(
@@ -2027,8 +2285,11 @@ class YouTubeToWavApp(ctk.CTk):
         self._sync_url_input_controls()
 
         conv_state = "disabled" if self._is_converting else "normal"
+        self.format_menu.set_enabled(not self._is_converting)
         self.sr_menu.configure(state=conv_state)
         self.bd_menu.configure(state=conv_state)
+        self.res_menu.configure(state=conv_state)
+        self.codec_menu.configure(state=conv_state)
         self.output_entry.configure(state=conv_state)
         self.browse_btn.configure(state=conv_state)
 
@@ -2072,6 +2333,35 @@ class YouTubeToWavApp(ctk.CTk):
         self._settings.theme = normalized
         self._persist_settings()
 
+    def _current_output_format(self) -> str:
+        return normalize_output_format(self.output_format_var.get())
+
+    def _apply_format_row_visibility(self) -> None:
+        if self._current_output_format() == "mp4":
+            self._sr_col.grid_remove()
+            self._bd_col.grid_remove()
+            self._res_col.grid()
+            self._codec_col.grid()
+        else:
+            self._res_col.grid_remove()
+            self._codec_col.grid_remove()
+            self._sr_col.grid()
+            self._bd_col.grid()
+
+    def _change_output_format(self, mode: str) -> None:
+        if self._is_converting:
+            return
+        normalized = normalize_output_format(mode)
+        self.output_format_var.set(normalized)
+        self._settings.output_format = normalized
+        self._apply_format_row_visibility()
+        # Update queued/pending track badges to reflect the newly selected target format
+        for row in self._rows.values():
+            if row.track.status in ("Queued", "Error", "Cancelled"):
+                row.set_format_badge(normalized)
+        self._sync_busy_controls()
+        self._persist_settings()
+
     def _on_sample_rate_change(self, value: str) -> None:
         if value in SAMPLE_RATES:
             self._settings.sample_rate = value
@@ -2080,6 +2370,16 @@ class YouTubeToWavApp(ctk.CTk):
     def _on_bit_depth_change(self, value: str) -> None:
         if value in BIT_DEPTHS:
             self._settings.bit_depth = value
+            self._persist_settings()
+
+    def _on_mp4_resolution_change(self, value: str) -> None:
+        if value in MP4_RESOLUTIONS:
+            self._settings.mp4_resolution = value
+            self._persist_settings()
+
+    def _on_mp4_codec_change(self, value: str) -> None:
+        if value in MP4_VIDEO_CODECS:
+            self._settings.mp4_video_codec = value
             self._persist_settings()
 
     def _on_output_dir_commit(self) -> None:
@@ -2108,7 +2408,7 @@ class YouTubeToWavApp(ctk.CTk):
     def _browse_output_folder(self) -> None:
         initial = self.output_dir_var.get().strip() or str(get_default_output_dir())
         chosen = filedialog.askdirectory(
-            title="Select Output Folder for WAV Files",
+            title="Select Output Folder",
             initialdir=initial if Path(initial).exists() else str(Path.home()),
         )
         if chosen:
@@ -2163,7 +2463,9 @@ class YouTubeToWavApp(ctk.CTk):
             if row.track.status in ("Queued", "Error", "Cancelled"):
                 row.set_trim_values(start, end)
                 updated += 1
-        self._set_status(f"Applied trim range to {updated} queued track(s).")
+        self._set_status(
+            f"Applied trim range to {updated} queued {'item' if updated == 1 else 'items'}."
+        )
 
     def _on_add_urls(self) -> None:
         if self._is_fetching or self._is_converting:
@@ -2192,7 +2494,7 @@ class YouTubeToWavApp(ctk.CTk):
             expand_mix = messagebox.askyesno(
                 "YouTube Radio / Mix Link Detected",
                 "One or more URLs appear to be an auto-generated YouTube Radio/Mix "
-                "playlist (list=RD... or start_radio=1), which can queue up to 200 tracks.\n\n"
+                "playlist (list=RD... or start_radio=1), which can queue up to 200 items.\n\n"
                 "Expand the entire Radio/Mix anyway?\n"
                 "Choose 'No' to add only the single linked video.",
             )
@@ -2203,7 +2505,7 @@ class YouTubeToWavApp(ctk.CTk):
         self._is_fetching = True
         self._sync_busy_controls()
         self.fetch_hint_label.configure(text=f"Loading {len(urls)} link(s)...")
-        self._set_status("Fetching track info...", dot="active")
+        self._set_status("Fetching item info...", dot="active")
         self._set_progress_visible(True)
         start_progress_indeterminate(self.overall_progress)
 
@@ -2251,6 +2553,9 @@ class YouTubeToWavApp(ctk.CTk):
     def _add_track_row(self, track: TrackItem, *, reflow: bool = True) -> None:
         if self.empty_label.winfo_ismapped():
             self.empty_label.grid_forget()
+
+        if track.status in ("Queued", "Error", "Cancelled"):
+            track.output_format = self._current_output_format()
 
         row = TrackRow(
             self.queue_scroll,
@@ -2309,7 +2614,7 @@ class YouTubeToWavApp(ctk.CTk):
 
         count = len(self._row_order)
         self.queue_title_label.configure(
-            text=f"{count} {'track' if count == 1 else 'tracks'}"
+            text=f"{count} {'item' if count == 1 else 'items'}"
         )
         if count == 0:
             self.empty_label.grid(row=0, column=0, pady=(20, 12))
@@ -2319,6 +2624,12 @@ class YouTubeToWavApp(ctk.CTk):
         return AudioSettings(
             sample_rate=SAMPLE_RATES[self.sample_rate_var.get()],
             bit_depth=self.bit_depth_var.get(),
+        )
+
+    def _get_video_settings(self) -> VideoSettings:
+        return VideoSettings(
+            resolution=self.mp4_resolution_var.get(),
+            video_codec=self.mp4_video_codec_var.get(),
         )
 
     def _on_start_conversion(self) -> None:
@@ -2331,7 +2642,7 @@ class YouTubeToWavApp(ctk.CTk):
             if self._rows[tid].track.status in ("Queued", "Error", "Cancelled")
         ]
         if not pending_ids:
-            messagebox.showinfo("Nothing to Convert", "Add tracks to the queue first.")
+            messagebox.showinfo("Nothing to Convert", "Add items to the queue first.")
             return
 
         for tid in pending_ids:
@@ -2346,7 +2657,7 @@ class YouTubeToWavApp(ctk.CTk):
             except ValueError as exc:
                 messagebox.showerror(
                     "Invalid Trim Timestamp",
-                    f"Track: {row.track.title}\n\n{exc}",
+                    f"Item: {row.track.title}\n\n{exc}",
                 )
                 return
 
@@ -2360,7 +2671,9 @@ class YouTubeToWavApp(ctk.CTk):
             messagebox.showerror("Invalid Output Folder", f"Could not create folder:\n{exc}")
             return
 
+        active_format = self._current_output_format()
         settings = self._get_audio_settings()
+        video_settings = self._get_video_settings()
         limits = self._current_limits()
         self._cancel_event.clear()
         self._is_converting = True
@@ -2445,10 +2758,13 @@ class YouTubeToWavApp(ctk.CTk):
                         status_callback=on_track_update,
                         cancel_event=self._cancel_event,
                         limits=limits,
+                        output_format=active_format,
+                        video_settings=video_settings,
                     )
-                    if not out_path.is_file() or out_path.stat().st_size <= 44:
+                    min_size = 256 if active_format == "mp4" else 44
+                    if not out_path.is_file() or out_path.stat().st_size <= min_size:
                         raise RuntimeError(
-                            f"Conversion produced no valid WAV file at {out_path}"
+                            f"Conversion produced no valid {active_format.upper()} file at {out_path}"
                         )
                     with state_lock:
                         produced_files.append(out_path)
@@ -2498,6 +2814,8 @@ class YouTubeToWavApp(ctk.CTk):
                     failed=failed,
                     output_dir=output_dir,
                     last_error=last_error_msg,
+                    output_format=active_format,
+                    produced_paths=list(produced_files),
                 ),
             )
 
@@ -2511,37 +2829,51 @@ class YouTubeToWavApp(ctk.CTk):
         failed: int,
         output_dir: Path,
         last_error: Optional[str] = None,
+        output_format: str = "wav",
+        produced_paths: Optional[list[Path]] = None,
     ) -> None:
         self._is_converting = False
         self._sync_busy_controls()
         self._set_progress_visible(False)
 
+        fmt_label = format_to_ui_label(output_format)
+        if produced_paths:
+            exts = {p.suffix.lower() for p in produced_paths}
+            if exts == {".mp4"}:
+                file_noun = "MP4 file" if completed == 1 else "MP4 files"
+            elif exts == {".wav"}:
+                file_noun = "WAV file" if completed == 1 else "WAV files"
+            else:
+                file_noun = "file" if completed == 1 else "files"
+        else:
+            file_noun = f"{fmt_label} {'file' if completed == 1 else 'files'}"
+
         if self._cancel_event.is_set():
             if completed > 0:
-                msg = f"Cancelled - saved {completed} of {total} WAV {'file' if completed == 1 else 'files'}."
+                msg = f"Cancelled - saved {completed} of {total} {file_noun}."
             else:
                 msg = "Cancelled."
             self._set_status(msg, color=TEXT_MUTED, dot="idle")
             return
 
         if completed == 0:
-            reason = last_error or "No WAV files were created."
+            reason = last_error or f"No {fmt_label} files were created."
             short_reason = reason if len(reason) <= 95 else f"{reason[:92]}..."
             self._set_status(
-                f"Conversion failed (0 WAV files created): {short_reason}",
+                f"Conversion failed (0 {fmt_label} files created): {short_reason}",
                 color=ERROR_STATUS_COLOR,
                 dot="error",
             )
             messagebox.showerror(
                 "Conversion Failed",
-                f"No WAV files were created ({failed or total} of {total} failed).\n\n"
+                f"No {fmt_label} files were created ({failed or total} of {total} failed).\n\n"
                 f"Last error:\n{reason}\n\n"
                 "Open 'Diagnostics / About' to copy the full error log.",
             )
             return
 
         if failed > 0:
-            reason = last_error or "One or more tracks failed."
+            reason = last_error or "One or more items failed."
             short_reason = reason if len(reason) <= 80 else f"{reason[:77]}..."
             self._set_status(
                 f"Finished with {failed} error(s) - saved {completed} of {total} ({short_reason})",
@@ -2550,14 +2882,14 @@ class YouTubeToWavApp(ctk.CTk):
             )
             messagebox.showwarning(
                 "Completed With Errors",
-                f"Saved {completed} of {total} WAV file(s) to:\n{output_dir}\n\n"
-                f"{failed} track(s) failed. Last error:\n{reason}\n\n"
+                f"Saved {completed} of {total} {fmt_label} file(s) to:\n{output_dir}\n\n"
+                f"{failed} {'item' if failed == 1 else 'items'} failed. Last error:\n{reason}\n\n"
                 "Open 'Diagnostics / About' to copy the full error log.",
             )
             return
 
         self._set_status(
-            f"Saved {completed} WAV {'file' if completed == 1 else 'files'} to {output_dir}.",
+            f"Saved {completed} {file_noun} to {output_dir}.",
             color=SUCCESS_STATUS_COLOR,
             dot="ready",
         )

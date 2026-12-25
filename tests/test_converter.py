@@ -31,11 +31,21 @@ from converter import (
     MissingBinaryError,
     ToolStatus,
     TrackItem,
+    VideoSettings,
     _parse_yt_dlp_progress_line,
+    build_ffmpeg_mp4_command,
+    build_ffmpeg_wav_command,
+    build_mp4_format_selector,
+    build_mp4_format_sort,
     build_yt_dlp_base_args,
+    clear_conversion_logs,
     clear_last_tool_error,
+    convert_track,
+    detect_h264_encoder,
+    detect_soxr_support,
     extract_urls_from_text,
     format_duration,
+    get_conversion_logs,
     get_default_output_dir,
     get_diagnostics,
     get_ffmpeg_exe,
@@ -43,11 +53,13 @@ from converter import (
     is_bin_dir_writable,
     is_radio_mix_url,
     parse_timestamp,
+    probe_media_codecs,
     read_bundled_doc,
     record_last_tool_error,
     resolve_tool_paths,
     resolve_urls,
     sanitize_filename,
+    transcode_to_mp4,
     transcode_to_wav,
     unique_output_path,
     validate_trim_range,
@@ -304,6 +316,8 @@ class TestAppStateAndUX(unittest.TestCase):
         self.window.output_dir_var.set(str(get_default_output_dir()))
         self.window.theme_menu.set("Dark")
         app.apply_theme_mode("dark")
+        self.window.format_menu.set("WAV")
+        self.window._change_output_format("wav")
         self.window._sync_busy_controls()
         self.window._update_idle_footer()
 
@@ -313,11 +327,15 @@ class TestAppStateAndUX(unittest.TestCase):
     def test_defaults_expand_playlists_off_direct_downloads_and_theme_kept(self) -> None:
         self.assertFalse(self._initial_expand_playlists)
         self.assertEqual(self._initial_output_dir, str(Path.home() / "Downloads"))
+        self.assertEqual(self.window.title(), "YouWav - YouTube to WAV & MP4")
         self.assertEqual(self.window.theme_menu.cget("values"), ["Dark", "Light", "System"])
+        self.assertEqual(self.window.format_menu.cget("values"), ["WAV", "MP4"])
         self.assertEqual(
             self.window.subtitle_label.cget("text"),
-            "Save YouTube videos as WAV audio files.",
+            "Save YouTube videos as WAV audio or MP4 video files.",
         )
+        self.assertEqual(self.window.queue_title_label.cget("text"), "0 items")
+        self.assertEqual(self.window.empty_heading_label.cget("text"), "No items in queue yet")
         self.assertNotIn("PCM", self.window.subtitle_label.cget("text"))
         self.assertFalse(hasattr(self.window, "youtube_only_cb"))
         self.assertFalse(hasattr(self.window, "youtube_only_var"))
@@ -429,9 +447,10 @@ class TestAppStateAndUX(unittest.TestCase):
             [],
         )
         self.assertEqual(len(self.window._rows), 2)
+        self.assertEqual(self.window.queue_title_label.cget("text"), "2 items")
         self.assertEqual(
             self.window.overall_status_label.cget("text"),
-            "Ready to convert 2 tracks",
+            "Ready to convert 2 items",
         )
         self.assertEqual(self.window.convert_btn.cget("state"), "normal")
         self.assertEqual(self.window.overall_progress.cget("mode"), "determinate")
@@ -661,6 +680,61 @@ class TestAppStateAndUX(unittest.TestCase):
         self.assertEqual(loaded.bit_depth, "16-bit PCM")
         self.assertEqual(loaded.output_dir, custom_dir)
 
+    def test_format_switcher_swaps_controls_cta_badges_and_persists(self) -> None:
+        # Starts in WAV mode
+        self.assertEqual(self.window.format_menu.get(), "WAV")
+        self.assertTrue(bool(self.window._sr_col.grid_info()))
+        self.assertTrue(bool(self.window._bd_col.grid_info()))
+        self.assertFalse(bool(self.window._res_col.grid_info()))
+        self.assertFalse(bool(self.window._codec_col.grid_info()))
+        self.assertEqual(self.window.convert_btn.cget("text"), "Convert Queue to WAV")
+        self.assertIs(self.window.convert_btn.cget("image"), self.window.icons.waveform_disabled)
+
+        # Add a track while in WAV mode, then switch to MP4
+        t1 = TrackItem(url="https://youtu.be/abc12345678", title="Clip 1", duration=90)
+        self.window._add_track_row(t1)
+        row = self.window._rows[t1.id]
+        self.assertEqual(row.format_badge_label.cget("text"), "WAV")
+
+        self.window.format_menu._select("MP4")
+        self.assertEqual(self.window.format_menu.get(), "MP4")
+        self.assertFalse(bool(self.window._sr_col.grid_info()))
+        self.assertFalse(bool(self.window._bd_col.grid_info()))
+        self.assertTrue(bool(self.window._res_col.grid_info()))
+        self.assertTrue(bool(self.window._codec_col.grid_info()))
+        self.assertEqual(self.window.convert_btn.cget("text"), "Convert Queue to MP4")
+        self.assertIs(self.window.convert_btn.cget("image"), self.window.icons.video_white)
+        self.assertEqual(row.format_badge_label.cget("text"), "MP4")
+
+        # Persist MP4 resolution and video codec
+        self.window._on_mp4_resolution_change("720p (HD)")
+        self.window._on_mp4_codec_change("H.264 (Max Compatibility)")
+        loaded = load_settings(self._settings_path)
+        self.assertEqual(loaded.output_format, "mp4")
+        self.assertEqual(loaded.mp4_resolution, "720p (HD)")
+        self.assertEqual(loaded.mp4_video_codec, "H.264 (Max Compatibility)")
+
+        # Completed MP4 card preserves MP4 badge and metadata even if toggle switches back to WAV
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4_file = Path(tmp) / "Clip 1.mp4"
+            mp4_file.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * (3 * 1024 * 1024))
+            row.update_status("Done", 1.0, mp4_file.name, output_path=str(mp4_file))
+            self.assertEqual(row.detail_label.cget("text"), "3.0 MB · MP4")
+            self.assertEqual(row.format_badge_label.cget("text"), "MP4")
+
+            self.window.format_menu._select("WAV")
+            self.assertEqual(row.format_badge_label.cget("text"), "MP4")
+
+            self.window._on_batch_finished(
+                total=1,
+                completed=1,
+                failed=0,
+                output_dir=Path(tmp),
+                output_format="mp4",
+                produced_paths=[mp4_file],
+            )
+            self.assertIn("Saved 1 MP4 file", self.window.overall_status_label.cget("text"))
+
 
 class TestSettingsPersistence(unittest.TestCase):
     def test_missing_file_returns_safe_defaults(self) -> None:
@@ -762,6 +836,10 @@ class TestSettingsPersistence(unittest.TestCase):
             "        'sample_rate': win.sample_rate_var.get(),\n"
             "        'bit_depth': win.bit_depth_var.get(),\n"
             "        'output_dir': win.output_dir_var.get(),\n"
+            "        'format_pill': win.format_menu.get(),\n"
+            "        'mp4_res': win.mp4_resolution_var.get(),\n"
+            "        'mp4_codec': win.mp4_video_codec_var.get(),\n"
+            "        'cta': win.convert_btn.cget('text'),\n"
             "    }\n"
             "    win.destroy()\n"
             "print(json.dumps(res))\n"
@@ -770,13 +848,16 @@ class TestSettingsPersistence(unittest.TestCase):
             cfg = Path(tmp) / "settings.json"
             custom_out = str(Path(tmp) / "MyWavs")
 
-            # Case 1: Saved Light mode + custom preferences restored before CTk.__init__
+            # Case 1: Saved Light mode + MP4 mode + custom preferences restored before CTk.__init__
             save_settings(
                 UserSettings(
                     theme="light",
+                    output_format="mp4",
                     output_dir=custom_out,
                     sample_rate="96 kHz (Hi-Res)",
                     bit_depth="32-bit Float",
+                    mp4_resolution="720p (HD)",
+                    mp4_video_codec="H.264 (Max Compatibility)",
                 ),
                 cfg,
             )
@@ -796,6 +877,10 @@ class TestSettingsPersistence(unittest.TestCase):
             self.assertEqual(res["sample_rate"], "96 kHz (Hi-Res)")
             self.assertEqual(res["bit_depth"], "32-bit Float")
             self.assertEqual(res["output_dir"], custom_out)
+            self.assertEqual(res["format_pill"], "MP4")
+            self.assertEqual(res["mp4_res"], "720p (HD)")
+            self.assertEqual(res["mp4_codec"], "H.264 (Max Compatibility)")
+            self.assertEqual(res["cta"], "Convert Queue to MP4")
 
             # Case 2: Saved System mode resolves live OS theme (Light=0) before CTk.__init__
             save_settings(UserSettings(theme="system", output_dir=custom_out), cfg)
@@ -909,6 +994,214 @@ class TestFFmpegTranscode(unittest.TestCase):
         with self.assertRaises(ConversionCancelled):
             transcode_to_wav(self.sample_input, out, settings, cancel_event=cancel)
         self.assertFalse(out.exists())
+
+    def test_mp4_format_selector_and_remux_vs_transcode_commands(self) -> None:
+        # Adaptive selection never forces avc1 inside -f (so 4K/1440p never downgrades to 1080p)
+        sel_1080 = build_mp4_format_selector(VideoSettings("1080p (Full HD)", "H.264 (Max Compatibility)"))
+        self.assertEqual(sel_1080, "bestvideo[height<=1080]+bestaudio/best[height<=1080]")
+        self.assertNotIn("avc1", sel_1080)
+
+        sel_4k = build_mp4_format_selector(VideoSettings("2160p (4K)", "H.264 (Max Compatibility)"))
+        self.assertEqual(sel_4k, "bestvideo[height<=2160]+bestaudio/best[height<=2160]")
+
+        sel_best = build_mp4_format_selector(
+            VideoSettings("Best Available", "Best Quality (VP9/AV1 + Opus)")
+        )
+        self.assertEqual(sel_best, "bestvideo+bestaudio/best")
+
+        # Best Quality uses yt-dlp native quality sort (None -> no -S override forcing H.264/AAC)
+        self.assertIsNone(
+            build_mp4_format_sort(VideoSettings("Best Available", "Best Quality (VP9/AV1 + Opus)"))
+        )
+        # H.264 (Max Compatibility) puts res,fps FIRST before H.264 + AAC tie-breakers
+        sort_h264 = build_mp4_format_sort(VideoSettings("2160p (4K)", "H.264 (Max Compatibility)"))
+        self.assertIsNotNone(sort_h264)
+        self.assertTrue(sort_h264.startswith("res,fps,vcodec:h264,acodec:aac"))
+
+        # WAV uses soxr resampler when supported
+        self.assertTrue(detect_soxr_support(self.ffmpeg))
+        wav_cmd = build_ffmpeg_wav_command(
+            self.ffmpeg,
+            self.tmp_dir / "in.webm",
+            self.tmp_dir / "out.wav",
+            AudioSettings(sample_rate=48000, bit_depth="24-bit PCM"),
+            use_soxr=True,
+        )
+        self.assertIn("-af", wav_cmd)
+        self.assertIn("aresample=resampler=soxr:precision=28", wav_cmd)
+
+        # Best Quality remuxes VP9/AV1 + Opus losslessly into MP4 (-c:v copy -c:a copy)
+        cmd_best = build_ffmpeg_mp4_command(
+            self.ffmpeg,
+            self.tmp_dir / "in_vp9.webm",
+            self.tmp_dir / "out_vp9.mp4",
+            VideoSettings("Best Available", "Best Quality (VP9/AV1 + Opus)"),
+            source_codecs=("vp9", "opus"),
+        )
+        self.assertEqual(cmd_best[cmd_best.index("-c:v") + 1], "copy")
+        self.assertEqual(cmd_best[cmd_best.index("-c:a") + 1], "copy")
+        self.assertIn("+faststart", cmd_best)
+
+        # Compatible H.264 + AAC untrimmed -> lossless -c:v copy -c:a copy remux
+        cmd_copy = build_ffmpeg_mp4_command(
+            self.ffmpeg,
+            self.tmp_dir / "in.mp4",
+            self.tmp_dir / "out.mp4",
+            VideoSettings("1080p (Full HD)", "H.264 (Max Compatibility)"),
+            source_codecs=("h264", "aac"),
+        )
+        self.assertEqual(cmd_copy[cmd_copy.index("-c:v") + 1], "copy")
+        self.assertEqual(cmd_copy[cmd_copy.index("-c:a") + 1], "copy")
+        self.assertIn("+faststart", cmd_copy)
+
+        # Untrimmed VP9 + AAC in H.264 (Max Compatibility) -> transcodes video with libx264 crf 18 medium,
+        # and STILL stream-copies AAC audio losslessly (-c:a copy)!
+        cmd_vp9_aac = build_ffmpeg_mp4_command(
+            self.ffmpeg,
+            self.tmp_dir / "in_4k.mp4",
+            self.tmp_dir / "out_4k.mp4",
+            VideoSettings("2160p (4K)", "H.264 (Max Compatibility)"),
+            source_codecs=("vp9", "aac"),
+            h264_encoder="libx264",
+        )
+        self.assertEqual(cmd_vp9_aac[cmd_vp9_aac.index("-c:v") + 1], "libx264")
+        self.assertEqual(cmd_vp9_aac[cmd_vp9_aac.index("-crf") + 1], "18")
+        self.assertEqual(cmd_vp9_aac[cmd_vp9_aac.index("-preset") + 1], "medium")
+        self.assertEqual(cmd_vp9_aac[cmd_vp9_aac.index("-c:a") + 1], "copy")
+
+        # Trimmed in H.264 (Max Compatibility) mode -> input-side -ss before -i + re-encode H.264 + 256k AAC
+        cmd_trim = build_ffmpeg_mp4_command(
+            self.ffmpeg,
+            self.tmp_dir / "in.mp4",
+            self.tmp_dir / "out_trim.mp4",
+            VideoSettings("720p (HD)", "H.264 (Max Compatibility)"),
+            start_sec=10.0,
+            end_sec=25.0,
+            source_codecs=("h264", "opus"),
+            h264_encoder="libx264",
+        )
+        self.assertLess(cmd_trim.index("-ss"), cmd_trim.index("-i"))
+        self.assertEqual(cmd_trim[cmd_trim.index("-t") + 1], "15.000")
+        self.assertEqual(cmd_trim[cmd_trim.index("-c:v") + 1], "libx264")
+        self.assertEqual(cmd_trim[cmd_trim.index("-c:a") + 1], "aac")
+        self.assertEqual(cmd_trim[cmd_trim.index("-b:a") + 1], "256k")
+
+        # Diagnostic conversion logs capture stream metadata & FFmpeg commands
+        clear_conversion_logs()
+        out_log_wav = self.tmp_dir / "log_check.wav"
+        transcode_to_wav(self.sample_input, out_log_wav, AudioSettings(), ffmpeg_exe=self.ffmpeg)
+        logs = get_conversion_logs()
+        self.assertTrue(any("[ffmpeg WAV]" in line for line in logs))
+        self.assertIn("Recent Stream / FFmpeg Logs:", get_diagnostics().to_report_text())
+
+    def test_mp4_remux_trim_transcode_and_cancel_end_to_end(self) -> None:
+        # Generate a 4s H.264 + AAC MP4 and a 3s VP8 + Opus WebM source
+        enc = detect_h264_encoder(self.ffmpeg)
+        src_mp4 = self.tmp_dir / "src_h264.mp4"
+        subprocess.run(
+            [
+                self.ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x180:rate=24:duration=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=4",
+                "-c:v",
+                enc,
+                "-b:v",
+                "800k",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                str(src_mp4),
+            ],
+            check=True,
+        )
+        self.assertEqual(probe_media_codecs(self.ffmpeg, src_mp4), ("h264", "aac"))
+
+        # 1. Fast remux (untrimmed H.264 + AAC)
+        out_remux = self.tmp_dir / "out_remux.mp4"
+        transcode_to_mp4(
+            src_mp4,
+            out_remux,
+            VideoSettings("1080p (Full HD)", "H.264 (Max Compatibility)"),
+            expected_duration=4.0,
+            ffmpeg_exe=self.ffmpeg,
+        )
+        self.assertTrue(out_remux.is_file() and out_remux.stat().st_size > 1024)
+        self.assertEqual(probe_media_codecs(self.ffmpeg, out_remux), ("h264", "aac"))
+
+        # 2. Trimmed MP4 (1.0s to 2.5s) in H.264 (Max Compatibility) mode
+        out_trim = self.tmp_dir / "out_trim.mp4"
+        transcode_to_mp4(
+            src_mp4,
+            out_trim,
+            VideoSettings("720p (HD)", "H.264 (Max Compatibility)"),
+            start_sec=1.0,
+            end_sec=2.5,
+            expected_duration=4.0,
+            ffmpeg_exe=self.ffmpeg,
+        )
+        self.assertTrue(out_trim.is_file() and out_trim.stat().st_size > 1024)
+        self.assertEqual(probe_media_codecs(self.ffmpeg, out_trim), ("h264", "aac"))
+
+        # 3. Cancel stops cleanly and removes partial MP4
+        out_cancel = self.tmp_dir / "out_cancel.mp4"
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(ConversionCancelled):
+            transcode_to_mp4(
+                src_mp4,
+                out_cancel,
+                VideoSettings(),
+                cancel_event=cancel,
+                ffmpeg_exe=self.ffmpeg,
+            )
+        self.assertFalse(out_cancel.exists())
+
+    def test_convert_track_mp4_uses_download_sections_for_trim_and_strict_args(self) -> None:
+        captured: list[list[str]] = []
+
+        def fake_stream(cmd: list[str], **_kwargs: object) -> tuple[int, str]:
+            captured.append(list(cmd))
+            return 1, "simulated stop"
+
+        track = TrackItem(
+            url="https://youtu.be/abc12345678",
+            title="Trimmed MP4 Test",
+            duration=300.0,
+            trim_start="00:30",
+            trim_end="01:00",
+        )
+        with mock.patch("converter._run_streaming_process", side_effect=fake_stream):
+            with self.assertRaisesRegex(RuntimeError, "simulated stop"):
+                convert_track(
+                    track,
+                    self.tmp_dir / "mp4_out",
+                    AudioSettings(),
+                    output_format="mp4",
+                    video_settings=VideoSettings("1080p (Full HD)", "Best Quality (VP9/AV1 + Opus)"),
+                )
+        # First attempt uses --download-sections *30.000-60.000, NO -S override in Best Quality mode
+        self.assertEqual(len(captured), 2)
+        self.assertNotIn("-S", captured[0])
+        self.assertIn("--download-sections", captured[0])
+        self.assertIn("*30.000-60.000", captured[0])
+        self.assertIn("--merge-output-format", captured[0])
+        self.assertEqual(captured[0][-2], "--")
+        self.assertNotIn("--download-sections", captured[1])
 
 
 if __name__ == "__main__":

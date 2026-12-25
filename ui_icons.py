@@ -260,6 +260,27 @@ def _draw_close_x(d: ImageDraw.ImageDraw, w: int, h: int, color: str) -> None:
     d.line([(w - pad, pad), (pad, h - pad)], fill=color, width=lw)
 
 
+def _draw_video_camera(d: ImageDraw.ImageDraw, w: int, h: int, color: str) -> None:
+    """Crisp Lucide-style video camera line icon (rounded body + right lens triangle)."""
+    lw = max(2, int(w * 0.085))
+    # Camera body on the left
+    d.rounded_rectangle(
+        [w * 0.08, h * 0.22, w * 0.64, h * 0.78],
+        radius=w * 0.10,
+        outline=color,
+        width=lw,
+    )
+    # Lens triangle on the right
+    pts = [
+        (w * 0.64, h * 0.43),
+        (w * 0.90, h * 0.26),
+        (w * 0.90, h * 0.74),
+        (w * 0.64, h * 0.57),
+    ]
+    for i in range(len(pts)):
+        d.line([pts[i], pts[(i + 1) % len(pts)]], fill=color, width=lw)
+
+
 def render_app_logo_pil(size: int) -> Image.Image:
     """Render the coral-red YouWav waveform logo as a crisp supersampled RGBA PIL Image."""
     sw = size * SS
@@ -304,9 +325,22 @@ class IconSet:
         self.waveform_muted = _render_pair(
             (15, 15), _draw_waveform, light_color="#57606A", dark_color="#8B949E"
         )
+        self.waveform_active = _render_pair(
+            (14, 14), _draw_waveform, light_color="#1F2328", dark_color="#F0F6FC"
+        )
         self.waveform_white = _render_single((15, 15), _draw_waveform, "#FFFFFF")
         self.waveform_disabled = _render_pair(
             (15, 15), _draw_waveform, light_color="#6E7781", dark_color="#6E7681"
+        )
+        self.video_muted = _render_pair(
+            (15, 15), _draw_video_camera, light_color="#57606A", dark_color="#8B949E"
+        )
+        self.video_active = _render_pair(
+            (15, 15), _draw_video_camera, light_color="#1F2328", dark_color="#F0F6FC"
+        )
+        self.video_white = _render_single((15, 15), _draw_video_camera, "#FFFFFF")
+        self.video_disabled = _render_pair(
+            (15, 15), _draw_video_camera, light_color="#6E7781", dark_color="#6E7681"
         )
         self.clock = _render_pair(
             (14, 14), _draw_clock, light_color="#57606A", dark_color="#8B949E"
