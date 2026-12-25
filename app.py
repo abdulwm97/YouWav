@@ -16,6 +16,7 @@ from typing import Callable, Optional
 
 import customtkinter as ctk
 from customtkinter.windows.widgets.appearance_mode import AppearanceModeTracker
+from customtkinter.windows.widgets.core_rendering import DrawEngine
 
 from converter import (
     BIT_DEPTHS,
@@ -155,6 +156,474 @@ def _set_windows_app_user_model_id() -> None:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("YouWav.Desktop")
     except Exception:
         pass
+
+
+def _get_windows_top_hwnd(window: tk.Misc) -> int:
+    """Return the native top-level Win32 HWND for a Tk/CTk window."""
+    if sys.platform != "win32" or not window.winfo_exists():
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetParent.argtypes = [ctypes.c_void_p]
+        user32.GetParent.restype = ctypes.c_void_p
+        wid = window.winfo_id()
+        parent = user32.GetParent(wid)
+        return int(parent or wid or 0)
+    except Exception:
+        return 0
+
+
+def _hex_to_colorref(hex_color: str) -> int:
+    """Convert '#RRGGBB' to Win32 COLORREF (0x00BBGGRR)."""
+    h = hex_color.lstrip("#")
+    r = int(h[0:2], 16)
+    g = int(h[2:4], 16)
+    b = int(h[4:6], 16)
+    return (b << 16) | (g << 8) | r
+
+
+def _dwm_flush() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.dwmapi.DwmFlush()
+    except Exception:
+        pass
+
+
+def _set_windows_cloak(window: tk.Misc, cloaked: bool) -> bool:
+    """Cloak/uncloak a Win32 window via DWMWA_CLOAK so DWM hides frame & shadow while painting."""
+    if sys.platform != "win32" or not window.winfo_exists():
+        return False
+    try:
+        hwnd = _get_windows_top_hwnd(window)
+        if not hwnd:
+            return False
+        dwmapi = ctypes.windll.dwmapi
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+        DWMWA_CLOAK = 13
+        flag = ctypes.c_int(1 if cloaked else 0)
+        hr = dwmapi.DwmSetWindowAttribute(
+            hwnd, DWMWA_CLOAK, ctypes.byref(flag), ctypes.sizeof(flag)
+        )
+        return hr == 0
+    except Exception:
+        return False
+
+
+def _set_windows_titlebar_inplace(
+    window: tk.Misc, color_mode: str, *, flush: bool = True
+) -> None:
+    """Update the Windows dark/light title bar in-place without withdraw()/deiconify()."""
+    if sys.platform != "win32" or not window.winfo_exists():
+        return
+    mode_lower = color_mode.strip().lower()
+    if mode_lower == "dark":
+        value = 1
+        caption_hex = WINDOW_BG[1]
+        text_hex = TEXT_PRIMARY[1]
+    elif mode_lower == "light":
+        value = 0
+        caption_hex = WINDOW_BG[0]
+        text_hex = TEXT_PRIMARY[0]
+    else:
+        return
+
+    try:
+        hwnd = _get_windows_top_hwnd(window)
+        if not hwnd:
+            return
+
+        dwmapi = ctypes.windll.dwmapi
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+        flag = ctypes.c_int(value)
+        DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+        DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19
+        if (
+            dwmapi.DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                ctypes.byref(flag),
+                ctypes.sizeof(flag),
+            )
+            != 0
+        ):
+            dwmapi.DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                ctypes.byref(flag),
+                ctypes.sizeof(flag),
+            )
+
+        # Windows 11 (22000+): explicitly set caption backdrop and text color so DWM repaints
+        # both titlebar background and caption text atomically in the same frame.
+        DWMWA_CAPTION_COLOR = 35
+        DWMWA_TEXT_COLOR = 36
+        caption_ref = ctypes.c_uint32(_hex_to_colorref(caption_hex))
+        text_ref = ctypes.c_uint32(_hex_to_colorref(text_hex))
+        hr_cap = dwmapi.DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            ctypes.byref(caption_ref),
+            ctypes.sizeof(caption_ref),
+        )
+        dwmapi.DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR,
+            ctypes.byref(text_ref),
+            ctypes.sizeof(text_ref),
+        )
+
+        if hr_cap != 0:
+            # Windows 10 fallback when DWMWA_CAPTION_COLOR is unsupported.
+            user32 = ctypes.windll.user32
+            user32.SendMessageW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_size_t,
+                ctypes.c_ssize_t,
+            ]
+            user32.SendMessageW.restype = ctypes.c_ssize_t
+            WM_NCACTIVATE = 0x0086
+            user32.SendMessageW(hwnd, WM_NCACTIVATE, 0, 0)
+            user32.SendMessageW(hwnd, WM_NCACTIVATE, 1, 0)
+
+            user32.SetWindowPos.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32.SetWindowPos.restype = ctypes.c_int
+            SWP_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_FLAGS)
+
+        if flush:
+            _dwm_flush()
+    except Exception:
+        pass
+
+
+_DRAW_ENGINE_CACHE_INSTALLED = False
+
+
+def _install_fast_draw_engine_cache() -> None:
+    """Memoize unchanged CustomTkinter rounded-rect geometry so theme switches only recolor."""
+    global _DRAW_ENGINE_CACHE_INSTALLED
+    if _DRAW_ENGINE_CACHE_INSTALLED:
+        return
+    _DRAW_ENGINE_CACHE_INSTALLED = True
+
+    orig_rect = DrawEngine.draw_rounded_rect_with_border
+
+    def _fast_draw_rect(
+        self: DrawEngine,
+        width: float,
+        height: float,
+        corner_radius: float,
+        border_width: float,
+        overwrite_preferred_drawing_method: Optional[str] = None,
+    ) -> bool:
+        key = (
+            width,
+            height,
+            corner_radius,
+            border_width,
+            overwrite_preferred_drawing_method or self.preferred_drawing_method,
+            self._round_width_to_even_numbers,
+            self._round_height_to_even_numbers,
+        )
+        if getattr(self, "_youwav_rect_key", None) == key:
+            return False
+        res = orig_rect(
+            self,
+            width,
+            height,
+            corner_radius,
+            border_width,
+            overwrite_preferred_drawing_method,
+        )
+        self._youwav_rect_key = key
+        return res
+
+    DrawEngine.draw_rounded_rect_with_border = _fast_draw_rect  # type: ignore[assignment]
+
+    orig_split = getattr(DrawEngine, "draw_rounded_rect_with_border_vertical_split", None)
+    if orig_split is not None:
+
+        def _fast_draw_split(
+            self: DrawEngine,
+            width: float,
+            height: float,
+            corner_radius: float,
+            border_width: float,
+            left_section_width: float,
+        ) -> bool:
+            key = (
+                width,
+                height,
+                corner_radius,
+                border_width,
+                left_section_width,
+                self.preferred_drawing_method,
+                self._round_width_to_even_numbers,
+                self._round_height_to_even_numbers,
+            )
+            if getattr(self, "_youwav_split_key", None) == key:
+                return False
+            res = orig_split(
+                self,
+                width,
+                height,
+                corner_radius,
+                border_width,
+                left_section_width,
+            )
+            self._youwav_split_key = key
+            return res
+
+        DrawEngine.draw_rounded_rect_with_border_vertical_split = _fast_draw_split  # type: ignore[assignment]
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_long),
+        ("y", ctypes.c_long),
+    ]
+
+
+class _FrozenWin32Overlay:
+    """Fast (~10 ms) native Win32 bitmap overlay that freezes the client area during theme redraw."""
+
+    def __init__(self, overlay_hwnd: int, hbmp: int) -> None:
+        self._hwnd = overlay_hwnd
+        self._hbmp = hbmp
+
+    def destroy(self) -> None:
+        if self._hwnd:
+            try:
+                user32 = ctypes.windll.user32
+                user32.DestroyWindow.argtypes = [ctypes.c_void_p]
+                user32.DestroyWindow.restype = ctypes.c_int
+                user32.DestroyWindow(self._hwnd)
+            except Exception:
+                pass
+            self._hwnd = 0
+        if self._hbmp:
+            try:
+                gdi32 = ctypes.windll.gdi32
+                gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+                gdi32.DeleteObject.restype = ctypes.c_int
+                gdi32.DeleteObject(self._hbmp)
+            except Exception:
+                pass
+            self._hbmp = 0
+
+
+def _create_frozen_cover(window: tk.Misc) -> Optional[_FrozenWin32Overlay]:
+    """Place a seamless native Win32 snapshot over the client area while widgets recolor."""
+    if sys.platform != "win32" or not window.winfo_exists():
+        return None
+    hbmp = 0
+    overlay_hwnd = 0
+    try:
+        if not window.winfo_viewable():
+            return None
+        client_hwnd = int(window.winfo_id())
+        top_hwnd = _get_windows_top_hwnd(window)
+        if not client_hwnd or not top_hwnd:
+            return None
+
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        dwmapi = ctypes.windll.dwmapi
+
+        user32.GetClientRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
+        user32.GetClientRect.restype = ctypes.c_int
+        user32.ClientToScreen.argtypes = [ctypes.c_void_p, ctypes.POINTER(_POINT)]
+        user32.ClientToScreen.restype = ctypes.c_int
+        user32.GetDC.argtypes = [ctypes.c_void_p]
+        user32.GetDC.restype = ctypes.c_void_p
+        user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        user32.ReleaseDC.restype = ctypes.c_int
+        user32.PrintWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+        user32.PrintWindow.restype = ctypes.c_int
+        user32.CreateWindowExW.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        user32.CreateWindowExW.restype = ctypes.c_void_p
+        user32.SendMessageW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        ]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+        user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.ShowWindow.restype = ctypes.c_int
+        user32.UpdateWindow.argtypes = [ctypes.c_void_p]
+        user32.UpdateWindow.restype = ctypes.c_int
+
+        gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+        gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+        gdi32.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        gdi32.CreateCompatibleBitmap.restype = ctypes.c_void_p
+        gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        gdi32.SelectObject.restype = ctypes.c_void_p
+        gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+        gdi32.DeleteObject.restype = ctypes.c_int
+        gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+        gdi32.DeleteDC.restype = ctypes.c_int
+
+        rect = _RECT()
+        if not user32.GetClientRect(client_hwnd, ctypes.byref(rect)):
+            return None
+        w = int(rect.right - rect.left)
+        h = int(rect.bottom - rect.top)
+        if w <= 0 or h <= 0:
+            return None
+
+        origin = _POINT(0, 0)
+        if not user32.ClientToScreen(client_hwnd, ctypes.byref(origin)):
+            return None
+
+        window.update_idletasks()
+        dc = user32.GetDC(client_hwnd)
+        if not dc:
+            return None
+        mdc = None
+        old_obj = None
+        try:
+            mdc = gdi32.CreateCompatibleDC(dc)
+            hbmp = int(gdi32.CreateCompatibleBitmap(dc, w, h) or 0)
+            if not mdc or not hbmp:
+                if hbmp:
+                    gdi32.DeleteObject(hbmp)
+                    hbmp = 0
+                return None
+            old_obj = gdi32.SelectObject(mdc, hbmp)
+            gdi32.BitBlt.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint32,
+            ]
+            gdi32.BitBlt.restype = ctypes.c_int
+            SRCCOPY = 0x00CC0020
+            captured = bool(gdi32.BitBlt(mdc, 0, 0, w, h, dc, 0, 0, SRCCOPY))
+            if not captured:
+                captured = bool(user32.PrintWindow(client_hwnd, mdc, 3))
+            if not captured:
+                gdi32.SelectObject(mdc, old_obj)
+                old_obj = None
+                gdi32.DeleteObject(hbmp)
+                hbmp = 0
+                return None
+        finally:
+            if old_obj and mdc:
+                gdi32.SelectObject(mdc, old_obj)
+            if mdc:
+                gdi32.DeleteDC(mdc)
+            user32.ReleaseDC(client_hwnd, dc)
+
+        WS_POPUP = 0x80000000
+        SS_BITMAP = 0x0000000E
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_NOACTIVATE = 0x08000000
+        overlay_hwnd = int(
+            user32.CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                "STATIC",
+                "",
+                WS_POPUP | SS_BITMAP,
+                int(origin.x),
+                int(origin.y),
+                w,
+                h,
+                top_hwnd,
+                0,
+                0,
+                0,
+            )
+            or 0
+        )
+        if not overlay_hwnd:
+            gdi32.DeleteObject(hbmp)
+            return None
+
+        # Disable DWM open/close transitions on the overlay so it appears and vanishes in 1 frame.
+        try:
+            dwmapi.DwmSetWindowAttribute.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                ctypes.c_uint,
+            ]
+            dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+            DWMWA_TRANSITIONS_FORCEDISABLED = 3
+            disable_anim = ctypes.c_int(1)
+            dwmapi.DwmSetWindowAttribute(
+                overlay_hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                ctypes.byref(disable_anim),
+                ctypes.sizeof(disable_anim),
+            )
+        except Exception:
+            pass
+
+        STM_SETIMAGE = 0x0172
+        IMAGE_BITMAP = 0
+        SW_SHOWNOACTIVATE = 4
+        user32.SendMessageW(overlay_hwnd, STM_SETIMAGE, IMAGE_BITMAP, hbmp)
+        user32.ShowWindow(overlay_hwnd, SW_SHOWNOACTIVATE)
+        user32.UpdateWindow(overlay_hwnd)
+        _dwm_flush()
+        return _FrozenWin32Overlay(overlay_hwnd, hbmp)
+    except Exception:
+        if overlay_hwnd or hbmp:
+            _FrozenWin32Overlay(overlay_hwnd, hbmp).destroy()
+        return None
 
 
 def _apply_app_icon(window: tk.Misc) -> None:
@@ -327,7 +796,241 @@ def start_progress_indeterminate(
     bar.start()
 
 
-class ThemeSegmentedControl(ctk.CTkFrame):
+def _rounded_rect_polygon(x0: float, y0: float, x1: float, y1: float, r: float) -> list[float]:
+    """Return smooth-polygon vertices for a rounded rectangle on a Tk Canvas."""
+    r = max(0.0, min(r, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+    return [
+        x0 + r, y0,
+        x0 + r, y0,
+        x1 - r, y0,
+        x1 - r, y0,
+        x1, y0,
+        x1, y0 + r,
+        x1, y0 + r,
+        x1, y1 - r,
+        x1, y1 - r,
+        x1, y1,
+        x1 - r, y1,
+        x1 - r, y1,
+        x0 + r, y1,
+        x0 + r, y1,
+        x0, y1,
+        x0, y1 - r,
+        x0, y1 - r,
+        x0, y0 + r,
+        x0, y0 + r,
+        x0, y0,
+    ]
+
+
+class _CanvasSegmentedControl(ctk.CTkFrame):
+    """Single-canvas icon+text segmented pill with zero Label boxes over Canvas."""
+
+    def __init__(
+        self,
+        master: ctk.CTkBaseClass,
+        segments: list[tuple[str, int]],
+        command: Callable[[str], None],
+        *,
+        initial: str,
+        height: int = 26,
+        gap: int = 4,
+    ) -> None:
+        super().__init__(
+            master,
+            corner_radius=9,
+            border_width=1,
+            border_color=BTN_SEC_BORDER,
+            fg_color=CARD_BG,
+        )
+        self._segments = segments
+        self._values = [label for label, _ in segments]
+        self._command = command
+        self._current = initial
+        self._hovered: Optional[str] = None
+        self._pressed: Optional[str] = None
+        self._enabled = True
+        self._seg_height = height
+        self._seg_gap = gap
+        self._hitboxes: list[tuple[str, float, float]] = []
+        self._photo_refs: list[object] = []
+
+        self._seg_canvas = tk.Canvas(
+            self,
+            highlightthickness=0,
+            bd=0,
+            relief="flat",
+        )
+        self._seg_canvas.grid(row=0, column=0, padx=3, pady=3)
+        self._seg_canvas.bind("<Motion>", self._on_motion)
+        self._seg_canvas.bind("<Leave>", self._on_leave)
+        self._seg_canvas.bind("<ButtonPress-1>", self._on_press)
+        self._seg_canvas.bind("<ButtonRelease-1>", self._on_release)
+
+        self._redraw_segments()
+
+    def _icon_for(self, label: str, active: bool) -> Optional[ctk.CTkImage]:
+        return None
+
+    def _resolve_color(self, color: tuple[str, str] | str) -> str:
+        return self._apply_appearance_mode(color)
+
+    def _segment_at(self, x: float) -> Optional[str]:
+        for label, x0, x1 in self._hitboxes:
+            if x0 <= x <= x1:
+                return label
+        return None
+
+    def _on_motion(self, event: tk.Event) -> None:
+        if not self._enabled:
+            if self._hovered is not None:
+                self._hovered = None
+                self._redraw_segments()
+            self._seg_canvas.configure(cursor="arrow")
+            return
+        hit = self._segment_at(event.x)
+        self._seg_canvas.configure(cursor="hand2" if hit is not None else "arrow")
+        if hit != self._hovered:
+            self._hovered = hit
+            self._redraw_segments()
+
+    def _on_leave(self, _event: object = None) -> None:
+        self._pressed = None
+        if self._hovered is not None:
+            self._hovered = None
+            self._redraw_segments()
+
+    def _on_press(self, event: tk.Event) -> None:
+        if not self._enabled:
+            return
+        self._pressed = self._segment_at(event.x)
+
+    def _on_release(self, event: tk.Event) -> None:
+        if not self._enabled:
+            self._pressed = None
+            return
+        target = self._segment_at(event.x)
+        pressed = self._pressed
+        self._pressed = None
+        if target is not None and target == pressed:
+            self._select(target)
+
+    def _select(self, mode: str) -> None:
+        if not self._enabled or mode == self._current:
+            return
+        self._current = mode
+        self._command(mode)
+
+    def set(self, value: str) -> None:
+        if value in self._values:
+            self._current = value
+            self._redraw_segments()
+
+    def get(self) -> str:
+        return self._current
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = enabled
+        if not enabled:
+            self._hovered = None
+            self._pressed = None
+            self._seg_canvas.configure(cursor="arrow")
+        self._redraw_segments()
+
+    def cget(self, attribute_name: str):
+        if attribute_name == "values":
+            return list(self._values)
+        return super().cget(attribute_name)
+
+    def _set_appearance_mode(self, mode_string: str) -> None:
+        super()._set_appearance_mode(mode_string)
+        self._redraw_segments()
+
+    def _set_scaling(self, *args, **kwargs) -> None:
+        super()._set_scaling(*args, **kwargs)
+        self._redraw_segments()
+
+    def _redraw_segments(self) -> None:
+        if not hasattr(self, "_seg_canvas") or not self._seg_canvas.winfo_exists():
+            return
+        scale = float(self._get_widget_scaling())
+        mode = self._get_appearance_mode()
+        gap = max(2, round(self._seg_gap * scale))
+        seg_h = max(18, round(self._seg_height * scale))
+        radius = max(3, round(6 * scale))
+        icon_gap = max(4, round(5 * scale))
+        font_px = -max(9, round(11 * scale))
+        font_spec = ("Segoe UI", font_px, "bold")
+
+        total_w = 0
+        widths: list[int] = []
+        for idx, (_, w_logical) in enumerate(self._segments):
+            sw = max(36, round(w_logical * scale))
+            widths.append(sw)
+            total_w += sw + (gap if idx > 0 else 0)
+
+        bg_hex = self._resolve_color(CARD_BG)
+        self._seg_canvas.configure(width=total_w, height=seg_h, bg=bg_hex)
+        self._seg_canvas.delete("all")
+        self._hitboxes = []
+        self._photo_refs = []
+
+        active_fill = self._resolve_color(("#E2E8F0", "#2A313C"))
+        active_hover = self._resolve_color(("#D8DEE4", "#323A46"))
+        inactive_hover = self._resolve_color(("#EEF2F6", "#1F242D"))
+        active_text = self._resolve_color(TEXT_PRIMARY)
+        inactive_text = self._resolve_color(TEXT_MUTED)
+        disabled_text = self._resolve_color(TEXT_DISABLED)
+
+        x = 0
+        cy = seg_h / 2.0
+        for (label, _), sw in zip(self._segments, widths):
+            x0, x1 = float(x), float(x + sw)
+            self._hitboxes.append((label, x0, x1))
+            is_active = label == self._current
+            is_hovered = self._enabled and (label == self._hovered)
+
+            if is_active:
+                fill = active_hover if is_hovered else active_fill
+                text_color = active_text if self._enabled else disabled_text
+            else:
+                fill = inactive_hover if is_hovered else ""
+                text_color = inactive_text if self._enabled else disabled_text
+
+            if fill:
+                pts = _rounded_rect_polygon(x0, 0.0, x1, float(seg_h), float(radius))
+                self._seg_canvas.create_polygon(pts, smooth=True, fill=fill, outline="")
+
+            ctk_img = self._icon_for(label, is_active)
+            photo = None
+            icon_w = 0
+            if ctk_img is not None:
+                photo = ctk_img.create_scaled_photo_image(scale, mode)
+                self._photo_refs.append(photo)
+                icon_w = photo.width()
+
+            # Measure text width on canvas to center icon + text as one crisp group.
+            txt_id = self._seg_canvas.create_text(
+                0, cy, text=label, font=font_spec, fill=text_color, anchor="w"
+            )
+            bbox = self._seg_canvas.bbox(txt_id)
+            text_w = (bbox[2] - bbox[0]) if bbox else 0
+            group_w = icon_w + (icon_gap if photo is not None else 0) + text_w
+            start_x = x0 + (sw - group_w) / 2.0
+
+            if photo is not None:
+                self._seg_canvas.create_image(
+                    start_x + icon_w / 2.0, cy, image=photo, anchor="center"
+                )
+                text_x = start_x + icon_w + icon_gap
+            else:
+                text_x = start_x
+            self._seg_canvas.coords(txt_id, text_x, cy)
+
+            x += sw + gap
+
+
+class ThemeSegmentedControl(_CanvasSegmentedControl):
     """Compact icon-enabled segmented pill for Dark / Light / System theme selection."""
 
     def __init__(
@@ -336,75 +1039,23 @@ class ThemeSegmentedControl(ctk.CTkFrame):
         icons: IconSet,
         command: Callable[[str], None],
     ) -> None:
-        super().__init__(
-            master,
-            corner_radius=9,
-            border_width=1,
-            border_color=BTN_SEC_BORDER,
-            fg_color=CARD_BG,
-        )
-        self._values = ["Dark", "Light", "System"]
-        self._command = command
-        self._current = "Dark"
-        self._buttons: dict[str, ctk.CTkButton] = {}
-
-        icon_map = {
+        self._icon_map = {
             "Dark": icons.moon,
             "Light": icons.sun,
             "System": icons.monitor,
         }
-        for idx, label in enumerate(self._values):
-            btn = ctk.CTkButton(
-                self,
-                text=label,
-                image=icon_map[label],
-                compound="left",
-                width=68 if label != "System" else 76,
-                height=26,
-                corner_radius=6,
-                border_width=0,
-                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-                command=lambda m=label: self._select(m),
-            )
-            btn.grid(row=0, column=idx, padx=2, pady=2)
-            self._buttons[label] = btn
+        super().__init__(
+            master,
+            segments=[("Dark", 68), ("Light", 68), ("System", 76)],
+            command=command,
+            initial="Dark",
+        )
 
-        self._refresh_styles()
-
-    def _select(self, mode: str) -> None:
-        self.set(mode)
-        self._command(mode)
-
-    def set(self, value: str) -> None:
-        if value in self._buttons:
-            self._current = value
-            self._refresh_styles()
-
-    def get(self) -> str:
-        return self._current
-
-    def cget(self, attribute_name: str):
-        if attribute_name == "values":
-            return list(self._values)
-        return super().cget(attribute_name)
-
-    def _refresh_styles(self) -> None:
-        for mode, btn in self._buttons.items():
-            if mode == self._current:
-                btn.configure(
-                    fg_color=("#E2E8F0", "#2A313C"),
-                    hover_color=("#D8DEE4", "#323A46"),
-                    text_color=TEXT_PRIMARY,
-                )
-            else:
-                btn.configure(
-                    fg_color="transparent",
-                    hover_color=("#EEF2F6", "#1F242D"),
-                    text_color=TEXT_MUTED,
-                )
+    def _icon_for(self, label: str, active: bool) -> Optional[ctk.CTkImage]:
+        return self._icon_map.get(label)
 
 
-class FormatSegmentedControl(ctk.CTkFrame):
+class FormatSegmentedControl(_CanvasSegmentedControl):
     """Compact icon-enabled segmented toggle for WAV / MP4 output format selection."""
 
     def __init__(
@@ -413,37 +1064,23 @@ class FormatSegmentedControl(ctk.CTkFrame):
         icons: IconSet,
         command: Callable[[str], None],
     ) -> None:
+        self._active_icons = {
+            "WAV": icons.waveform_active,
+            "MP4": icons.video_active,
+        }
+        self._muted_icons = {
+            "WAV": icons.waveform_muted,
+            "MP4": icons.video_muted,
+        }
         super().__init__(
             master,
-            corner_radius=9,
-            border_width=1,
-            border_color=BTN_SEC_BORDER,
-            fg_color=CARD_BG,
+            segments=[("WAV", 68), ("MP4", 68)],
+            command=command,
+            initial="WAV",
         )
-        self._values = ["WAV", "MP4"]
-        self._icons = icons
-        self._command = command
-        self._current = "WAV"
-        self._enabled = True
-        self._buttons: dict[str, ctk.CTkButton] = {}
 
-        for idx, label in enumerate(self._values):
-            btn = ctk.CTkButton(
-                self,
-                text=label,
-                image=icons.waveform_active if label == "WAV" else icons.video_muted,
-                compound="left",
-                width=68,
-                height=26,
-                corner_radius=6,
-                border_width=0,
-                font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-                command=lambda m=label: self._select(m),
-            )
-            btn.grid(row=0, column=idx, padx=2, pady=2)
-            self._buttons[label] = btn
-
-        self._refresh_styles()
+    def _icon_for(self, label: str, active: bool) -> Optional[ctk.CTkImage]:
+        return self._active_icons.get(label) if active else self._muted_icons.get(label)
 
     def _select(self, mode: str) -> None:
         if not self._enabled or mode == self._current:
@@ -453,52 +1090,16 @@ class FormatSegmentedControl(ctk.CTkFrame):
 
     def set(self, value: str) -> None:
         upper = value.strip().upper()
-        if upper in self._buttons:
+        if upper in self._values:
             self._current = upper
-            self._refresh_styles()
-
-    def get(self) -> str:
-        return self._current
-
-    def set_enabled(self, enabled: bool) -> None:
-        self._enabled = enabled
-        state = "normal" if enabled else "disabled"
-        for btn in self._buttons.values():
-            btn.configure(state=state)
-
-    def cget(self, attribute_name: str):
-        if attribute_name == "values":
-            return list(self._values)
-        return super().cget(attribute_name)
-
-    def _refresh_styles(self) -> None:
-        active_icons = {
-            "WAV": self._icons.waveform_active,
-            "MP4": self._icons.video_active,
-        }
-        muted_icons = {
-            "WAV": self._icons.waveform_muted,
-            "MP4": self._icons.video_muted,
-        }
-        for mode, btn in self._buttons.items():
-            if mode == self._current:
-                btn.configure(
-                    fg_color=("#E2E8F0", "#2A313C"),
-                    hover_color=("#D8DEE4", "#323A46"),
-                    text_color=TEXT_PRIMARY,
-                    image=active_icons[mode],
-                )
-            else:
-                btn.configure(
-                    fg_color="transparent",
-                    hover_color=("#EEF2F6", "#1F242D"),
-                    text_color=TEXT_MUTED,
-                    image=muted_icons[mode],
-                )
+            self._redraw_segments()
 
 
 class AboutDiagnosticsDialog(ctk.CTkToplevel):
     """Modal window showing bundled tool versions, yt-dlp self-updater, last error, and licenses."""
+
+    def _windows_set_titlebar_color(self, color_mode: str) -> None:
+        _set_windows_titlebar_inplace(self, color_mode)
 
     def __init__(self, master: YouTubeToWavApp) -> None:
         super().__init__(master)
@@ -1248,9 +1849,15 @@ def apply_theme_mode(theme: str) -> str:
 class YouTubeToWavApp(ctk.CTk):
     """Main desktop application window."""
 
-    def __init__(self, settings_path: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        settings_path: Optional[Path] = None,
+        *,
+        start_hidden: bool = False,
+    ) -> None:
         harden_windows_dll_search_order()
         _set_windows_app_user_model_id()
+        _install_fast_draw_engine_cache()
 
         self._settings_path: Path = (
             settings_path if settings_path is not None else get_settings_path()
@@ -1262,6 +1869,9 @@ class YouTubeToWavApp(ctk.CTk):
         ctk.set_default_color_theme("dark-blue")
         self._settings.theme = apply_theme_mode(self._settings.theme)
 
+        self._startup_done = False
+        self._defer_titlebar_mode: Optional[str] = None
+        self._in_theme_switch = False
         super().__init__(fg_color=WINDOW_BG)
 
         self.title(APP_DISPLAY_NAME)
@@ -1299,8 +1909,51 @@ class YouTubeToWavApp(ctk.CTk):
         self._check_tools_status()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
+        self._startup_done = True
+        if not start_hidden:
+            self._reveal_startup_window()
+
+    def _reveal_startup_window(self) -> None:
+        """Paint the initial widget tree while cloaked, then reveal in a single frame."""
+        self.update_idletasks()
+        self._apply_window_icon()
+        _set_windows_titlebar_inplace(
+            self, ctk.get_appearance_mode(), flush=False
+        )
+        cloaked = _set_windows_cloak(self, True)
+        if not cloaked:
+            try:
+                self.attributes("-alpha", 0.0)
+            except Exception:
+                pass
+        self.deiconify()
+        self._window_exists = True
+        tk.Tk.update(self)
+        if cloaked:
+            _set_windows_cloak(self, False)
+            _dwm_flush()
+        else:
+            try:
+                self.attributes("-alpha", 1.0)
+            except Exception:
+                pass
+
     def _apply_window_icon(self) -> None:
         _apply_app_icon(self)
+
+    def _windows_set_titlebar_color(self, color_mode: str) -> None:
+        if not getattr(self, "_startup_done", False):
+            # Stay hidden during CTk.__init__ while _build_ui() runs (prevents ghost window).
+            try:
+                tk.Tk.withdraw(self)
+            except Exception:
+                pass
+            return
+        if getattr(self, "_in_theme_switch", False):
+            # Defer title bar flip until all widgets finish recoloring behind the cover.
+            self._defer_titlebar_mode = color_mode
+            return
+        _set_windows_titlebar_inplace(self, color_mode)
 
     def _build_ui(self) -> None:
         self.grid_columnconfigure(0, weight=1)
@@ -2329,7 +2982,41 @@ class YouTubeToWavApp(ctk.CTk):
         save_settings(self._settings, self._settings_path)
 
     def _change_theme(self, mode: str) -> None:
-        normalized = apply_theme_mode(mode)
+        normalized = normalize_theme(mode)
+        prev_effective = ctk.get_appearance_mode()
+
+        # Predict if the effective light/dark palette will actually change.
+        if normalized == "system":
+            needs_recolor = True
+        else:
+            needs_recolor = normalized != prev_effective.strip().lower()
+
+        cover = _create_frozen_cover(self) if needs_recolor else None
+        self._in_theme_switch = True
+        self._defer_titlebar_mode = None
+        pending_titlebar: Optional[str] = None
+        try:
+            normalized = apply_theme_mode(normalized)
+            self.theme_menu.set(theme_to_ui_label(normalized))
+            if needs_recolor:
+                self.update_idletasks()
+            pending_titlebar = self._defer_titlebar_mode
+            self._defer_titlebar_mode = None
+        finally:
+            self._in_theme_switch = False
+            if pending_titlebar is not None:
+                _set_windows_titlebar_inplace(
+                    self, pending_titlebar, flush=(cover is None)
+                )
+            if cover is not None:
+                try:
+                    cover.destroy()
+                except Exception:
+                    pass
+                if self.winfo_exists():
+                    self.update_idletasks()
+                    _dwm_flush()
+
         self._settings.theme = normalized
         self._persist_settings()
 

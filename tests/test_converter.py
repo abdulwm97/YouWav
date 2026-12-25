@@ -290,7 +290,10 @@ class TestAppStateAndUX(unittest.TestCase):
             app.YouTubeToWavApp, "_check_tools_status", lambda _self: None
         )
         cls._check_patch.start()
-        cls.window = app.YouTubeToWavApp(settings_path=cls._settings_path)
+        cls.window = app.YouTubeToWavApp(
+            settings_path=cls._settings_path,
+            start_hidden=True,
+        )
         cls.window.withdraw()
         cls._initial_expand_playlists = cls.window.expand_playlists_var.get()
         cls._initial_output_dir = cls.window.output_dir_var.get()
@@ -652,9 +655,21 @@ class TestAppStateAndUX(unittest.TestCase):
 
     def test_theme_switcher_and_conversion_settings_persist_immediately(self) -> None:
         # Clicking Light in the segmented theme switcher writes "light" immediately
+        # without ever withdrawing/deiconifying the window (prevents Windows blank-screen flicker)
+        with (
+            mock.patch.object(app.tk.Tk, "withdraw", wraps=app.tk.Tk.withdraw) as withdraw_mock,
+            mock.patch.object(app.tk.Tk, "deiconify", wraps=app.tk.Tk.deiconify) as deiconify_mock,
+        ):
+            self.window.theme_menu._select("Light")
+            self.assertEqual(self.window.theme_menu.get(), "Light")
+            self.assertEqual(app.ctk.get_appearance_mode(), "Light")
+            self.window.theme_menu._select("Dark")
+            self.assertEqual(self.window.theme_menu.get(), "Dark")
+            self.assertEqual(app.ctk.get_appearance_mode(), "Dark")
+            withdraw_mock.assert_not_called()
+            deiconify_mock.assert_not_called()
+
         self.window.theme_menu._select("Light")
-        self.assertEqual(self.window.theme_menu.get(), "Light")
-        self.assertEqual(app.ctk.get_appearance_mode(), "Light")
         saved = json.loads(self._settings_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["theme"], "light")
 
@@ -826,7 +841,7 @@ class TestSettingsPersistence(unittest.TestCase):
             "    mock.patch.object(app.YouTubeToWavApp, '_check_tools_status', lambda _s: None),\n"
             "    mock.patch.object(app.AppearanceModeTracker, 'detect_appearance_mode', return_value=fake_os_mode),\n"
             "):\n"
-            "    win = app.YouTubeToWavApp(settings_path=cfg_path)\n"
+            "    win = app.YouTubeToWavApp(settings_path=cfg_path, start_hidden=True)\n"
             "    win.withdraw()\n"
             "    res = {\n"
             "        'order': order,\n"
