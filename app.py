@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -57,6 +58,19 @@ from settings import (
     theme_to_ui_label,
 )
 from ui_icons import IconSet
+from updater import (
+    ReleaseInfo,
+    UpdateCancelled,
+    UpdateCheckResult,
+    YtDlpUpdateCheckResult,
+    check_for_updates,
+    check_yt_dlp_update,
+    cleanup_stale_update_dirs,
+    download_verified_installer,
+    is_installed_windows_app,
+    is_newer_yt_dlp_version,
+    launch_silent_installer,
+)
 from version import APP_DESCRIPTION, APP_DISPLAY_NAME, APP_NAME, APP_VERSION
 
 
@@ -1101,20 +1115,37 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
     def _windows_set_titlebar_color(self, color_mode: str) -> None:
         _set_windows_titlebar_inplace(self, color_mode)
 
+    def _sync_windows_titlebar(self) -> None:
+        if self.winfo_exists():
+            _set_windows_titlebar_inplace(self, ctk.get_appearance_mode())
+
     def __init__(self, master: YouTubeToWavApp) -> None:
         super().__init__(master)
         self._parent_app = master
-        self.title(f"About & Diagnostics - {APP_NAME}")
-        self.geometry("700x560")
-        self.minsize(620, 480)
+        self.title(f"About {APP_NAME}")
+        self.geometry("740x580")
+        self.minsize(660, 500)
         self.configure(fg_color=WINDOW_BG)
-        _apply_app_icon(self)
-        self.after(250, lambda: _apply_app_icon(self))
         self.transient(master)
+        self.update_idletasks()
+        _apply_app_icon(self)
+        self._sync_windows_titlebar()
+        self.after(50, self._sync_windows_titlebar)
+        self.after(250, lambda: _apply_app_icon(self))
         self.grab_set()
 
         self._diagnostics: Optional[DiagnosticsInfo] = None
         self._is_updating = False
+        self._is_checking_app_update = False
+        self._is_app_updating = False
+        self._is_checking_ytdlp_update = False
+        self._dialog_closed = False
+        self._app_update_state = "checking"
+        self._ytdlp_update_state = "checking"
+        self._ytdlp_latest_version: Optional[str] = None
+        self._ytdlp_check_error: Optional[str] = None
+        self._pending_release: Optional[ReleaseInfo] = None
+        self._app_update_cancel = threading.Event()
         self._custom_log_active = False
 
         self.grid_columnconfigure(0, weight=1)
@@ -1131,13 +1162,28 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
             image=master.icons.app_logo,
         ).grid(row=0, column=0, rowspan=2, padx=(0, 12), sticky="w")
 
+        title_row = ctk.CTkFrame(header, fg_color="transparent")
+        title_row.grid(row=0, column=1, sticky="w")
+
         ctk.CTkLabel(
-            header,
-            text=f"{APP_NAME}  v{APP_VERSION}",
+            title_row,
+            text=APP_NAME,
             font=ctk.CTkFont(family="Segoe UI", size=19, weight="bold"),
             text_color=TEXT_PRIMARY,
             anchor="w",
-        ).grid(row=0, column=1, sticky="w")
+        ).grid(row=0, column=0, sticky="w")
+
+        self.version_badge_lbl = ctk.CTkLabel(
+            title_row,
+            text=f"v{APP_VERSION}",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=TEXT_MUTED,
+            fg_color=("#E5EBF2", "#1F242D"),
+            corner_radius=6,
+            padx=8,
+            pady=2,
+        )
+        self.version_badge_lbl.grid(row=0, column=1, sticky="w", padx=(8, 0), pady=(2, 0))
 
         ctk.CTkLabel(
             header,
@@ -1146,6 +1192,67 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
             text_color=TEXT_MUTED,
             anchor="w",
         ).grid(row=1, column=1, sticky="w")
+
+        self.update_slot = ctk.CTkFrame(header, fg_color="transparent", height=32)
+        self.update_slot.grid(row=0, column=2, rowspan=2, sticky="e", padx=(12, 0))
+        self.update_slot.grid_rowconfigure(0, minsize=32)
+
+        # States 1 & 2: Checking ("Checking app updates...") / Up to date ("✓ App up to date")
+        self.app_update_status_lbl = ctk.CTkLabel(
+            self.update_slot,
+            text="Checking app updates...",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=TEXT_MUTED,
+            anchor="e",
+        )
+
+        # State 3: Update available ("Update App to vX.Y.Z" with download icon)
+        self.app_update_action_btn = ctk.CTkButton(
+            self.update_slot,
+            text="Update App",
+            image=master.icons.download_white,
+            compound="left",
+            height=32,
+            corner_radius=8,
+            fg_color=PRIMARY_RED,
+            hover_color=PRIMARY_RED_HOVER,
+            border_width=0,
+            text_color="#FFFFFF",
+            text_color_disabled="#FFFFFF",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=self._on_app_update_action,
+        )
+
+        # State 4: Offline / Error ("Couldn't check app updates" + inline Retry)
+        self.app_update_error_row = ctk.CTkFrame(self.update_slot, fg_color="transparent")
+        self.app_update_error_lbl = ctk.CTkLabel(
+            self.app_update_error_row,
+            text="Couldn't check app updates",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=TEXT_MUTED,
+            anchor="e",
+        )
+        self.app_update_error_lbl.grid(row=0, column=0, sticky="e", padx=(0, 8))
+
+        self.app_update_retry_btn = ctk.CTkButton(
+            self.app_update_error_row,
+            text="Retry",
+            width=54,
+            height=26,
+            corner_radius=6,
+            fg_color=BTN_SEC_BG,
+            hover_color=BTN_SEC_HOVER,
+            border_width=1,
+            border_color=BTN_SEC_BORDER,
+            text_color=TEXT_PRIMARY,
+            text_color_disabled=TEXT_DISABLED,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            command=lambda: self._start_app_update_check(force_refresh=True),
+        )
+        self.app_update_retry_btn.grid(row=0, column=1, sticky="e")
+
+        self._render_update_slot_state("checking")
+        self.protocol("WM_DELETE_WINDOW", self._on_dialog_close)
 
         # Tabs
         self.tabs = ctk.CTkTabview(
@@ -1162,11 +1269,14 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
             text_color=TEXT_PRIMARY,
         )
         self.tabs.grid(row=1, column=0, sticky="nsew", padx=18, pady=(4, 12))
+        self.updates_tab = self.tabs.add("Updates & Status")
         self.diag_tab = self.tabs.add("Diagnostics")
         self.legal_tab = self.tabs.add("License & Notices")
 
+        self._build_updates_tab()
         self._build_diagnostics_tab()
         self._build_legal_tab()
+        self.tabs.set("Updates & Status")
 
         # Footer close button
         footer = ctk.CTkFrame(self, fg_color="transparent")
@@ -1185,10 +1295,166 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
             border_color=BTN_SEC_BORDER,
             text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=12),
-            command=self.destroy,
+            command=self._on_dialog_close,
         ).grid(row=0, column=1, sticky="e")
 
         self.refresh_diagnostics()
+        self._start_app_update_check(force_refresh=False)
+        self._start_ytdlp_update_check(force_refresh=False)
+
+    def _build_updates_tab(self) -> None:
+        self.updates_tab.grid_columnconfigure(0, weight=1)
+
+        # Card 1: System Health summary (no raw paths or build hashes)
+        health_card = ctk.CTkFrame(
+            self.updates_tab,
+            corner_radius=10,
+            border_width=1,
+            border_color=CARD_BORDER,
+            fg_color=INNER_BG,
+        )
+        health_card.grid(row=0, column=0, sticky="ew", padx=6, pady=(8, 12))
+        health_card.grid_columnconfigure(0, weight=1)
+
+        health_top = ctk.CTkFrame(health_card, fg_color="transparent")
+        health_top.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
+        health_top.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            health_top,
+            text="System Health",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+
+        self.health_summary_lbl = ctk.CTkLabel(
+            health_top,
+            text="Checking bundled tools...",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=TEXT_MUTED,
+            anchor="e",
+        )
+        self.health_summary_lbl.grid(row=0, column=1, sticky="e")
+
+        self.health_detail_lbl = ctk.CTkLabel(
+            health_card,
+            text="Verifying bundled yt-dlp, Deno, and FFmpeg components...",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=TEXT_MUTED,
+            anchor="w",
+            justify="left",
+        )
+        self.health_detail_lbl.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 12))
+
+        # Card 2: YouTube Engine (yt-dlp)
+        engine_card = ctk.CTkFrame(
+            self.updates_tab,
+            corner_radius=10,
+            border_width=1,
+            border_color=CARD_BORDER,
+            fg_color=INNER_BG,
+        )
+        engine_card.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 12))
+        engine_card.grid_columnconfigure(0, weight=1)
+
+        engine_top = ctk.CTkFrame(engine_card, fg_color="transparent")
+        engine_top.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
+        engine_top.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            engine_top,
+            text="YouTube Engine (yt-dlp)",
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+
+        self.ytdlp_overview_ver_lbl = ctk.CTkLabel(
+            engine_top,
+            text="Checking...",
+            font=ctk.CTkFont(family="Consolas", size=11),
+            text_color=TEXT_MUTED,
+            anchor="e",
+        )
+        self.ytdlp_overview_ver_lbl.grid(row=0, column=1, sticky="e")
+
+        ctk.CTkLabel(
+            engine_card,
+            text="Keeps YouTube extraction working smoothly when YouTube changes stream formats.",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=TEXT_MUTED,
+            anchor="w",
+            justify="left",
+        ).grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 12))
+
+        engine_actions = ctk.CTkFrame(engine_card, fg_color="transparent")
+        engine_actions.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 12))
+        engine_actions.grid_columnconfigure(2, weight=1)
+
+        self.update_ytdlp_btn = ctk.CTkButton(
+            engine_actions,
+            text="Checking yt-dlp...",
+            image=self._parent_app.icons.download_disabled,
+            compound="left",
+            width=212,
+            height=32,
+            corner_radius=8,
+            fg_color=BTN_SEC_BG,
+            hover_color=BTN_SEC_HOVER,
+            border_width=1,
+            border_color=BTN_SEC_BORDER,
+            text_color=TEXT_DISABLED,
+            text_color_disabled=TEXT_DISABLED,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            state="disabled",
+            command=self._on_update_ytdlp,
+        )
+        self.update_ytdlp_btn.grid(row=0, column=0, padx=(0, 8), sticky="w")
+
+        self.updates_refresh_btn = ctk.CTkButton(
+            engine_actions,
+            text="Refresh",
+            image=self._parent_app.icons.refresh,
+            compound="left",
+            width=96,
+            height=32,
+            corner_radius=8,
+            fg_color=BTN_SEC_BG,
+            hover_color=BTN_SEC_HOVER,
+            border_width=1,
+            border_color=BTN_SEC_BORDER,
+            text_color=TEXT_PRIMARY,
+            text_color_disabled=TEXT_DISABLED,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            command=self._on_updates_refresh_clicked,
+        )
+        self.updates_refresh_btn.grid(row=0, column=1, sticky="w")
+
+        # Live progress/status area shown only during active app downloads or yt-dlp updates
+        self.updates_activity_frame = ctk.CTkFrame(
+            self.updates_tab, fg_color="transparent"
+        )
+        self.updates_activity_frame.grid_columnconfigure(0, weight=1)
+
+        self.updates_activity_lbl = ctk.CTkLabel(
+            self.updates_activity_frame,
+            text="",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            text_color=TEXT_MUTED,
+            anchor="w",
+        )
+        self.updates_activity_lbl.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+
+        self.app_update_progress = ctk.CTkProgressBar(
+            self.updates_activity_frame,
+            height=6,
+            corner_radius=3,
+            fg_color=TRACK_BAR_BG,
+            progress_color=ACTIVE_PROGRESS_COLOR,
+        )
+        set_progress_bar(self.app_update_progress, 0.0)
+        self.app_update_progress.grid(row=1, column=0, sticky="ew")
 
     def _build_diagnostics_tab(self) -> None:
         self.diag_tab.grid_columnconfigure(0, weight=1)
@@ -1253,14 +1519,17 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
         tools_card.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 10))
         tools_card.grid_columnconfigure(2, weight=1)
 
-        for col, text in enumerate(("Component", "Version", "Resolved Path")):
+        col_pads = ((14, 16), (4, 28), (4, 14))
+        for col, (text, pad) in enumerate(
+            zip(("Component", "Version", "Resolved Path"), col_pads)
+        ):
             ctk.CTkLabel(
                 tools_card,
                 text=text,
                 font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
                 text_color=TEXT_MUTED,
                 anchor="w",
-            ).grid(row=0, column=col, sticky="w", padx=12, pady=(10, 4))
+            ).grid(row=0, column=col, sticky="w", padx=pad, pady=(10, 4))
 
         self._tool_labels: dict[str, tuple[ctk.CTkLabel, ctk.CTkLabel]] = {}
         for idx, (key, display) in enumerate(
@@ -1272,7 +1541,7 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
                 font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
                 text_color=TEXT_PRIMARY,
                 anchor="w",
-            ).grid(row=idx, column=0, sticky="w", padx=12, pady=5)
+            ).grid(row=idx, column=0, sticky="w", padx=col_pads[0], pady=5)
 
             ver_lbl = ctk.CTkLabel(
                 tools_card,
@@ -1280,7 +1549,7 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
                 font=ctk.CTkFont(family="Consolas", size=11),
                 anchor="w",
             )
-            ver_lbl.grid(row=idx, column=1, sticky="w", padx=12, pady=5)
+            ver_lbl.grid(row=idx, column=1, sticky="w", padx=col_pads[1], pady=5)
 
             path_lbl = ctk.CTkLabel(
                 tools_card,
@@ -1289,7 +1558,7 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
                 text_color=TEXT_MUTED,
                 anchor="w",
             )
-            path_lbl.grid(row=idx, column=2, sticky="ew", padx=12, pady=5)
+            path_lbl.grid(row=idx, column=2, sticky="ew", padx=col_pads[2], pady=5)
             self._tool_labels[key] = (ver_lbl, path_lbl)
 
         ctk.CTkFrame(tools_card, height=4, fg_color="transparent").grid(
@@ -1303,69 +1572,64 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
 
         btn_row = ctk.CTkFrame(actions, fg_color="transparent")
         btn_row.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        btn_row.grid_columnconfigure(4, weight=1)
-
-        self.update_ytdlp_btn = ctk.CTkButton(
-            btn_row,
-            text="Check / Update yt-dlp",
-            width=162,
-            height=30,
-            corner_radius=8,
-            fg_color=PRIMARY_RED,
-            hover_color=PRIMARY_RED_HOVER,
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            command=self._on_update_ytdlp,
-        )
-        self.update_ytdlp_btn.grid(row=0, column=0, padx=(0, 8))
+        btn_row.grid_columnconfigure(3, weight=1)
 
         self.refresh_btn = ctk.CTkButton(
             btn_row,
             text="Refresh",
-            width=78,
-            height=30,
+            image=self._parent_app.icons.refresh,
+            compound="left",
+            width=94,
+            height=32,
             corner_radius=8,
             fg_color=BTN_SEC_BG,
             hover_color=BTN_SEC_HOVER,
             border_width=1,
             border_color=BTN_SEC_BORDER,
             text_color=TEXT_PRIMARY,
+            text_color_disabled=TEXT_DISABLED,
             font=ctk.CTkFont(family="Segoe UI", size=12),
-            command=self.refresh_diagnostics,
+            command=self._on_refresh_clicked,
         )
-        self.refresh_btn.grid(row=0, column=1, padx=(0, 8))
+        self.refresh_btn.grid(row=0, column=0, padx=(0, 8))
 
         self.copy_log_btn = ctk.CTkButton(
             btn_row,
             text="Copy Log / Error",
-            width=126,
-            height=30,
+            image=self._parent_app.icons.clipboard,
+            compound="left",
+            width=144,
+            height=32,
             corner_radius=8,
             fg_color=BTN_SEC_BG,
             hover_color=BTN_SEC_HOVER,
             border_width=1,
             border_color=BTN_SEC_BORDER,
             text_color=TEXT_LABEL,
+            text_color_disabled=TEXT_DISABLED,
             font=ctk.CTkFont(family="Segoe UI", size=12),
             command=self._copy_log_output,
         )
-        self.copy_log_btn.grid(row=0, column=2, padx=(0, 8))
+        self.copy_log_btn.grid(row=0, column=1, padx=(0, 8))
 
         self.copy_btn = ctk.CTkButton(
             btn_row,
             text="Copy Report",
-            width=102,
-            height=30,
+            image=self._parent_app.icons.file_text,
+            compound="left",
+            width=120,
+            height=32,
             corner_radius=8,
             fg_color=BTN_SEC_BG,
             hover_color=BTN_SEC_HOVER,
             border_width=1,
             border_color=BTN_SEC_BORDER,
             text_color=TEXT_LABEL,
+            text_color_disabled=TEXT_DISABLED,
             font=ctk.CTkFont(family="Segoe UI", size=12),
             command=self._copy_report,
         )
-        self.copy_btn.grid(row=0, column=3)
+        self.copy_btn.grid(row=0, column=2)
 
         self.update_log = ctk.CTkTextbox(
             actions,
@@ -1381,7 +1645,7 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
         self.update_log.grid(row=1, column=0, sticky="nsew")
         self._set_log_text(
             "Bundled binaries are resolved explicitly from bin/ without relying on system PATH.\n"
-            "Use 'Check / Update yt-dlp' to update yt-dlp.exe from yt-dlp/yt-dlp@stable."
+            "yt-dlp updates automatically check yt-dlp/yt-dlp@latest."
         )
 
     def _build_legal_tab(self) -> None:
@@ -1422,10 +1686,11 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
 
     def refresh_diagnostics(self) -> None:
         self.refresh_btn.configure(state="disabled")
+        self.updates_refresh_btn.configure(state="disabled")
 
         def worker() -> None:
             info = get_diagnostics()
-            self.after(0, lambda: self._apply_diagnostics(info))
+            self._safe_after(lambda: self._apply_diagnostics(info))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1434,6 +1699,7 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
             return
         self._diagnostics = info
         self.refresh_btn.configure(state="normal")
+        self.updates_refresh_btn.configure(state="normal")
 
         self.install_dir_lbl.configure(text=str(info.install_dir))
         self.bin_dir_lbl.configure(text=str(info.bin_dir))
@@ -1446,6 +1712,7 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
                 text="Read-only ✗", text_color=ERROR_STATUS_COLOR
             )
 
+        unavailable: list[str] = []
         for key, tool in (
             ("yt_dlp", info.yt_dlp),
             ("deno", info.deno),
@@ -1453,9 +1720,42 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
         ):
             ver_lbl, path_lbl = self._tool_labels[key]
             healthy = tool.exists and tool.ok
+            if not healthy:
+                unavailable.append(tool.name)
             ver_color = SUCCESS_STATUS_COLOR if healthy else ERROR_STATUS_COLOR
             ver_lbl.configure(text=tool.version, text_color=ver_color)
             path_lbl.configure(text=str(tool.path))
+
+        # Update System Health summary card on Updates & Status tab
+        if not unavailable and info.bin_writable:
+            self.health_summary_lbl.configure(
+                text="✓ All bundled tools ready",
+                text_color=SUCCESS_STATUS_COLOR,
+            )
+            self.health_detail_lbl.configure(
+                text="yt-dlp, Deno, and FFmpeg are installed and ready for WAV and MP4 conversions.",
+                text_color=TEXT_MUTED,
+            )
+        elif unavailable:
+            self.health_summary_lbl.configure(
+                text=f"⚠ {', '.join(unavailable)} unavailable",
+                text_color=ERROR_STATUS_COLOR,
+            )
+            self.health_detail_lbl.configure(
+                text="Some bundled components could not be verified. Open the Diagnostics tab for details.",
+                text_color=TEXT_MUTED,
+            )
+        else:
+            self.health_summary_lbl.configure(
+                text="⚠ Bundled folder is read-only",
+                text_color=("#B45309", "#D29922"),
+            )
+            self.health_detail_lbl.configure(
+                text="Conversions work, but in-app yt-dlp updates need write access. Open Diagnostics for details.",
+                text_color=TEXT_MUTED,
+            )
+
+        self._reconcile_ytdlp_update_ui()
 
         if not self._custom_log_active:
             sections: list[str] = []
@@ -1472,8 +1772,416 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
                     "Bundled binaries are resolved explicitly from bin/ without relying on system PATH."
                 )
 
-    def _on_update_ytdlp(self) -> None:
+    def _safe_after(self, callback: Callable[[], None]) -> None:
+        """Schedule a UI callback only while the dialog is still alive."""
+        if self._dialog_closed:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+            self.after(0, self._run_if_alive, callback)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _run_if_alive(self, callback: Callable[[], None]) -> None:
+        if self._dialog_closed:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+            callback()
+        except tk.TclError:
+            pass
+
+    def destroy(self) -> None:
+        self._dialog_closed = True
+        self._app_update_cancel.set()
+        super().destroy()
+
+    def _on_dialog_close(self) -> None:
+        self.destroy()
+
+    def _set_app_update_progress_visible(
+        self,
+        visible: bool,
+        *,
+        status_text: str = "",
+        color: tuple[str, str] = TEXT_MUTED,
+    ) -> None:
+        if visible:
+            self.updates_activity_lbl.configure(text=status_text, text_color=color)
+            self.updates_activity_frame.grid(row=2, column=0, sticky="ew", padx=6, pady=(0, 8))
+        else:
+            set_progress_bar(self.app_update_progress, 0.0)
+            self.updates_activity_lbl.configure(text="")
+            self.updates_activity_frame.grid_remove()
+
+    def _render_update_slot_state(
+        self,
+        state: str,
+        *,
+        release: Optional[ReleaseInfo] = None,
+    ) -> None:
+        """Switch the header update slot cleanly between Checking, Up to date, Update available, and Error."""
+        if self._dialog_closed or not self.winfo_exists():
+            return
+        self._app_update_state = state
+        self.app_update_status_lbl.grid_remove()
+        self.app_update_action_btn.grid_remove()
+        self.app_update_error_row.grid_remove()
+
+        if state == "checking":
+            self.app_update_status_lbl.configure(
+                text="Checking app updates...",
+                font=ctk.CTkFont(family="Segoe UI", size=12),
+                text_color=TEXT_MUTED,
+            )
+            self.app_update_status_lbl.grid(row=0, column=0, sticky="e")
+        elif state == "up_to_date":
+            self.app_update_status_lbl.configure(
+                text="✓ App up to date",
+                font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+                text_color=SUCCESS_STATUS_COLOR,
+            )
+            self.app_update_status_lbl.grid(row=0, column=0, sticky="e")
+        elif state == "update_available":
+            target = release or self._pending_release
+            label = f"Update App to v{target.version}" if target is not None else "Update App"
+            self.app_update_action_btn.configure(
+                state="normal",
+                text=label,
+                image=self._parent_app.icons.download_white,
+            )
+            self.app_update_action_btn.grid(row=0, column=0, sticky="e")
+        else:
+            self.app_update_error_row.grid(row=0, column=0, sticky="e")
+
+    def _start_app_update_check(self, *, force_refresh: bool = False) -> None:
+        if self._dialog_closed or self._is_checking_app_update or self._is_app_updating:
+            return
+        self._is_checking_app_update = True
+        self._render_update_slot_state("checking")
+
+        def worker() -> None:
+            result = check_for_updates(
+                current_version=APP_VERSION,
+                force_refresh=force_refresh,
+            )
+            self._safe_after(lambda r=result: self._on_app_update_check_done(r))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_app_update_check_done(self, result: UpdateCheckResult) -> None:
+        if self._dialog_closed or not self.winfo_exists():
+            return
+        self._is_checking_app_update = False
+
+        if result.error:
+            self._pending_release = None
+            self._render_update_slot_state("error")
+            return
+
+        if not result.update_available or result.latest is None:
+            self._pending_release = None
+            self._render_update_slot_state("up_to_date")
+            return
+
+        self._pending_release = result.latest
+        self._render_update_slot_state("update_available", release=result.latest)
+
+    def _on_app_update_action(self) -> None:
+        if self._is_app_updating or self._is_updating or self._pending_release is None:
+            return
+        self._prompt_and_start_app_update(self._pending_release)
+
+    def _prompt_and_start_app_update(self, release: ReleaseInfo) -> None:
+        if not is_installed_windows_app():
+            open_page = messagebox.askyesno(
+                "Update Available",
+                f"{APP_NAME} v{release.version} is available (current: v{APP_VERSION}).\n\n"
+                "This copy is running in portable or development mode rather than an installed app.\n"
+                "Open the GitHub Releases page in your browser to download it?",
+            )
+            if open_page:
+                webbrowser.open(release.html_url)
+            return
+
+        if self._parent_app._is_converting or self._parent_app._is_fetching:
+            messagebox.showwarning(
+                "Busy",
+                f"{APP_NAME} v{release.version} is available, but metadata fetching or conversions are still running.\n\n"
+                "Wait for them to finish, then click 'Update to v"
+                f"{release.version}' to install.",
+            )
+            return
+
+        proceed = messagebox.askyesno(
+            "Update Available",
+            f"{APP_NAME} v{release.version} is available (installed: v{APP_VERSION}).\n\n"
+            "Download, verify SHA-256, install silently, and relaunch YouWav now?",
+        )
+        if proceed:
+            self._start_app_update_download(release)
+
+    def _start_app_update_download(self, release: ReleaseInfo) -> None:
+        if self._is_app_updating or self._is_updating:
+            return
+        if self._parent_app._is_converting or self._parent_app._is_fetching:
+            messagebox.showwarning(
+                "Busy",
+                "Please wait for active metadata fetching or conversions to finish before updating.",
+            )
+            return
+
+        self._is_app_updating = True
+        self._custom_log_active = True
+        self._app_update_cancel.clear()
+        self.tabs.set("Updates & Status")
+        self.app_update_action_btn.configure(state="disabled", text="Downloading...")
+        self.update_ytdlp_btn.configure(state="disabled")
+        self._set_app_update_progress_visible(
+            True,
+            status_text=f"Downloading {APP_NAME} v{release.version}...",
+        )
+        set_progress_bar(self.app_update_progress, 0.0)
+        self._set_log_text(
+            f"Downloading {release.installer_name} and SHA256SUMS.txt from GitHub Releases...\n"
+        )
+
+        last_ui_tick = [0.0]
+
+        def on_progress(done_bytes: int, total_bytes: int) -> None:
+            now = time.monotonic()
+            if total_bytes > 0 and done_bytes < total_bytes and (now - last_ui_tick[0]) < 0.1:
+                return
+            last_ui_tick[0] = now
+            frac = (done_bytes / total_bytes) if total_bytes > 0 else 0.0
+            done_mb = done_bytes / (1024 * 1024)
+            total_mb = total_bytes / (1024 * 1024) if total_bytes > 0 else 0.0
+
+            def _apply() -> None:
+                if not self._is_app_updating:
+                    return
+                if total_bytes > 0:
+                    set_progress_bar(self.app_update_progress, frac)
+                    pct = int(min(100, round(frac * 100)))
+                    self.app_update_action_btn.configure(text=f"Downloading {pct}%")
+                    self.updates_activity_lbl.configure(
+                        text=f"Downloading {APP_NAME} v{release.version}: {done_mb:.1f} / {total_mb:.1f} MB ({pct}%)"
+                    )
+                    self._set_log_text(
+                        f"Downloading {release.installer_name}: {done_mb:.1f} / {total_mb:.1f} MB ({pct}%)..."
+                    )
+                else:
+                    self.updates_activity_lbl.configure(
+                        text=f"Downloading {APP_NAME} v{release.version}: {done_mb:.1f} MB..."
+                    )
+                    self._set_log_text(
+                        f"Downloading {release.installer_name}: {done_mb:.1f} MB..."
+                    )
+
+            self._safe_after(_apply)
+
+        def worker() -> None:
+            try:
+                installer_path = download_verified_installer(
+                    release,
+                    progress_cb=on_progress,
+                    cancel_event=self._app_update_cancel,
+                )
+                self._safe_after(lambda p=installer_path: self._on_app_update_ready(release, p))
+            except UpdateCancelled:
+                self._safe_after(self._on_app_update_cancelled)
+            except Exception as exc:
+                msg = _redact_user_home(str(exc))
+                self._safe_after(lambda m=msg: self._on_app_update_failed(m))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_app_update_ready(self, release: ReleaseInfo, installer_path: Path) -> None:
+        if self._dialog_closed or not self.winfo_exists():
+            return
+        set_progress_bar(self.app_update_progress, 1.0, active_color=DONE_PROGRESS_COLOR)
+        self.app_update_action_btn.configure(state="disabled", text="Installing...")
+        self._set_app_update_progress_visible(
+            True,
+            status_text=f"Verified! Installing {APP_NAME} v{release.version} and relaunching...",
+            color=SUCCESS_STATUS_COLOR,
+        )
+        self._set_log_text(
+            f"[VERIFIED]\n"
+            f"SHA-256 checksum verified for {release.installer_name}.\n"
+            f"Starting silent installer and closing {APP_NAME} to complete update..."
+        )
+        try:
+            launch_silent_installer(installer_path)
+        except Exception as exc:
+            self._on_app_update_failed(_redact_user_home(str(exc)))
+            return
+        # Close YouWav promptly so Inno Setup can replace files and relaunch the updated build.
+        self._parent_app.after(150, self._parent_app.destroy)
+
+    def _on_app_update_cancelled(self) -> None:
+        if self._dialog_closed or not self.winfo_exists():
+            return
+        self._is_app_updating = False
+        self._set_app_update_progress_visible(False)
+        self._render_update_slot_state("update_available")
+        self._reconcile_ytdlp_update_ui()
+        self._set_log_text("[CANCELLED]\nApp update download was cancelled.")
+
+    def _on_app_update_failed(self, error_text: str) -> None:
+        if self._dialog_closed or not self.winfo_exists():
+            return
+        self._is_app_updating = False
+        self._set_app_update_progress_visible(False)
+        self._render_update_slot_state("update_available")
+        self._reconcile_ytdlp_update_ui()
+        self._set_log_text(f"[FAILED]\n{error_text}")
+
+    def _on_updates_refresh_clicked(self) -> None:
+        self.refresh_diagnostics()
+        self._start_app_update_check(force_refresh=True)
+        self._start_ytdlp_update_check(force_refresh=True)
+
+    def _on_refresh_clicked(self) -> None:
+        self.refresh_diagnostics()
+        self._start_ytdlp_update_check(force_refresh=True)
+
+    def _start_ytdlp_update_check(self, *, force_refresh: bool = False) -> None:
+        if self._dialog_closed or self._is_checking_ytdlp_update or self._is_updating:
+            return
+        self._is_checking_ytdlp_update = True
+        self._ytdlp_check_error = None
+        self._ytdlp_latest_version = None
+        self._render_ytdlp_update_state("checking")
+
+        current_ver = (
+            self._diagnostics.yt_dlp.version if self._diagnostics is not None else ""
+        )
+
+        def worker() -> None:
+            result = check_yt_dlp_update(
+                current_version=current_ver,
+                force_refresh=force_refresh,
+            )
+            self._safe_after(lambda r=result: self._on_ytdlp_update_check_done(r))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_ytdlp_update_check_done(self, result: YtDlpUpdateCheckResult) -> None:
+        if self._dialog_closed or not self.winfo_exists():
+            return
+        self._is_checking_ytdlp_update = False
+        if result.error or not result.latest_version:
+            self._ytdlp_latest_version = None
+            self._ytdlp_check_error = result.error or "Unavailable"
+        else:
+            self._ytdlp_latest_version = result.latest_version
+            self._ytdlp_check_error = None
+        self._reconcile_ytdlp_update_ui()
+
+    def _reconcile_ytdlp_update_ui(self) -> None:
+        if self._dialog_closed or not self.winfo_exists() or self._is_updating:
+            return
+        if self._is_checking_ytdlp_update:
+            self._render_ytdlp_update_state("checking")
+            return
+        if self._ytdlp_check_error is not None or not self._ytdlp_latest_version:
+            self._render_ytdlp_update_state("error")
+            return
+        if self._diagnostics is None:
+            self._render_ytdlp_update_state("checking")
+            return
+
+        installed = self._diagnostics.yt_dlp.version
+        latest = self._ytdlp_latest_version
+        try:
+            needs_update = is_newer_yt_dlp_version(latest, installed)
+        except ValueError:
+            needs_update = True
+
+        if needs_update:
+            self._render_ytdlp_update_state("update_available", latest_version=latest)
+        else:
+            self._render_ytdlp_update_state("up_to_date", latest_version=latest)
+
+    def _render_ytdlp_update_state(
+        self,
+        state: str,
+        *,
+        latest_version: Optional[str] = None,
+    ) -> None:
+        if self._dialog_closed or not self.winfo_exists():
+            return
+        self._ytdlp_update_state = state
+
+        # Update yt-dlp version label on both Updates & Status and Diagnostics tabs cleanly
+        if self._diagnostics is not None and "yt_dlp" in self._tool_labels:
+            tool = self._diagnostics.yt_dlp
+            ver_lbl, _ = self._tool_labels["yt_dlp"]
+            healthy = tool.exists and tool.ok
+            ver_color = SUCCESS_STATUS_COLOR if healthy else ERROR_STATUS_COLOR
+            display_ver = f"{tool.version} (Latest)" if (state == "up_to_date" and healthy) else tool.version
+            ver_lbl.configure(text=display_ver, text_color=ver_color)
+            self.ytdlp_overview_ver_lbl.configure(text=display_ver, text_color=ver_color)
+
         if self._is_updating:
+            return
+
+        btn_state = "disabled" if self._is_app_updating else "normal"
+        if state == "checking":
+            self.update_ytdlp_btn.configure(
+                state="disabled",
+                text="Checking yt-dlp...",
+                image=self._parent_app.icons.download_disabled,
+                fg_color=BTN_SEC_BG,
+                hover_color=BTN_SEC_HOVER,
+                border_width=1,
+                border_color=BTN_SEC_BORDER,
+                text_color=TEXT_DISABLED,
+                text_color_disabled=TEXT_DISABLED,
+            )
+        elif state == "up_to_date":
+            self.update_ytdlp_btn.configure(
+                state="disabled",
+                text="yt-dlp up to date",
+                image=self._parent_app.icons.check_disabled,
+                fg_color=BTN_SEC_BG,
+                hover_color=BTN_SEC_HOVER,
+                border_width=1,
+                border_color=BTN_SEC_BORDER,
+                text_color=TEXT_DISABLED,
+                text_color_disabled=TEXT_DISABLED,
+            )
+        elif state == "update_available":
+            ver = latest_version or self._ytdlp_latest_version or ""
+            label = f"Update yt-dlp to {ver}" if ver else "Update yt-dlp"
+            self.update_ytdlp_btn.configure(
+                state=btn_state,
+                text=label,
+                image=self._parent_app.icons.download_white,
+                fg_color=PRIMARY_RED,
+                hover_color=PRIMARY_RED_HOVER,
+                border_width=0,
+                text_color="#FFFFFF",
+                text_color_disabled="#FFFFFF",
+            )
+        else:
+            self.update_ytdlp_btn.configure(
+                state=btn_state,
+                text="Check / Update yt-dlp",
+                image=self._parent_app.icons.download,
+                fg_color=BTN_SEC_BG,
+                hover_color=BTN_SEC_HOVER,
+                border_width=1,
+                border_color=BTN_SEC_BORDER,
+                text_color=TEXT_PRIMARY,
+                text_color_disabled=TEXT_DISABLED,
+            )
+
+    def _on_update_ytdlp(self) -> None:
+        if self._is_updating or self._is_app_updating:
             return
         if self._parent_app._is_converting or self._parent_app._is_fetching:
             messagebox.showwarning(
@@ -1484,25 +2192,25 @@ class AboutDiagnosticsDialog(ctk.CTkToplevel):
 
         self._is_updating = True
         self._custom_log_active = True
-        self.update_ytdlp_btn.configure(state="disabled", text="Updating...")
+        self.update_ytdlp_btn.configure(state="disabled", text="Updating yt-dlp...")
         self._set_log_text(
-            "Running bundled bin/yt-dlp.exe --ignore-config --update-to yt-dlp/yt-dlp@stable ...\n"
+            "Running bundled bin/yt-dlp.exe --ignore-config --update-to yt-dlp/yt-dlp@latest ...\n"
         )
 
         def worker() -> None:
             ok, output = update_yt_dlp()
-            self.after(0, lambda: self._on_update_finished(ok, output))
+            self._safe_after(lambda: self._on_update_finished(ok, output))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_update_finished(self, ok: bool, output: str) -> None:
-        if not self.winfo_exists():
+        if self._dialog_closed or not self.winfo_exists():
             return
         self._is_updating = False
-        self.update_ytdlp_btn.configure(state="normal", text="Check / Update yt-dlp")
         prefix = "[OK]\n" if ok else "[FAILED]\n"
         self._set_log_text(prefix + output)
         self.refresh_diagnostics()
+        self._start_ytdlp_update_check(force_refresh=True)
         self._parent_app._check_tools_status()
 
     def _copy_log_output(self) -> None:
@@ -1907,6 +2615,7 @@ class YouTubeToWavApp(ctk.CTk):
         self._sync_busy_controls()
         self._update_idle_footer()
         self._check_tools_status()
+        threading.Thread(target=cleanup_stale_update_dirs, daemon=True).start()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._startup_done = True
@@ -1993,10 +2702,10 @@ class YouTubeToWavApp(ctk.CTk):
 
         self.about_btn = ctk.CTkButton(
             header_controls,
-            text="Diagnostics / About",
+            text="About",
             image=self.icons.info,
             compound="left",
-            width=156,
+            width=88,
             height=32,
             corner_radius=8,
             fg_color=BTN_SEC_BG,
@@ -3555,7 +4264,7 @@ class YouTubeToWavApp(ctk.CTk):
                 "Conversion Failed",
                 f"No {fmt_label} files were created ({failed or total} of {total} failed).\n\n"
                 f"Last error:\n{reason}\n\n"
-                "Open 'Diagnostics / About' to copy the full error log.",
+                "Open 'About' (Diagnostics tab) to copy the full error log.",
             )
             return
 
@@ -3571,7 +4280,7 @@ class YouTubeToWavApp(ctk.CTk):
                 "Completed With Errors",
                 f"Saved {completed} of {total} {fmt_label} file(s) to:\n{output_dir}\n\n"
                 f"{failed} {'item' if failed == 1 else 'items'} failed. Last error:\n{reason}\n\n"
-                "Open 'Diagnostics / About' to copy the full error log.",
+                "Open 'About' (Diagnostics tab) to copy the full error log.",
             )
             return
 

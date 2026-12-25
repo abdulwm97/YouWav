@@ -171,7 +171,8 @@ def test_update_yt_dlp_pins_repo_and_rolls_back_on_broken_binary(tmp_path: Path)
     called_cmd = run_mock.call_args[0][0]
     assert "--ignore-config" in called_cmd
     assert "--update-to" in called_cmd
-    assert "yt-dlp/yt-dlp@stable" in called_cmd
+    assert "yt-dlp/yt-dlp@latest" in called_cmd
+    assert "yt-dlp/yt-dlp@stable" not in called_cmd
     assert run_mock.call_args.kwargs["cwd"] == str(tmp_path.resolve())
 
 

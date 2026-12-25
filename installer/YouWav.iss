@@ -6,7 +6,7 @@
 #endif
 
 #define MyAppName "YouWav"
-#define MyAppDisplayName "YouWav - YouTube to WAV"
+#define MyAppDisplayName "YouWav - YouTube to WAV & MP4"
 #define MyAppPublisher "YouWav Contributors"
 #define MyAppExeName "YouWav.exe"
 
@@ -54,6 +54,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDi
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Flags: nowait skipifnotsilent
 
 [UninstallDelete]
 ; Remove any yt-dlp self-update backups or temp files created inside the user-writable bin/ folder

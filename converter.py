@@ -537,7 +537,7 @@ def update_yt_dlp(bin_dir: Optional[Path] = None) -> tuple[bool, str]:
 
     try:
         proc = subprocess.run(
-            [str(yt_dlp_exe), "--ignore-config", "--update-to", "yt-dlp/yt-dlp@stable"],
+            [str(yt_dlp_exe), "--ignore-config", "--update-to", "yt-dlp/yt-dlp@latest"],
             cwd=str(tools.bin_dir),
             capture_output=True,
             text=True,

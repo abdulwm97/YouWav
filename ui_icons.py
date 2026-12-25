@@ -281,6 +281,68 @@ def _draw_video_camera(d: ImageDraw.ImageDraw, w: int, h: int, color: str) -> No
         d.line([pts[i], pts[(i + 1) % len(pts)]], fill=color, width=lw)
 
 
+def _draw_download(d: ImageDraw.ImageDraw, w: int, h: int, color: str) -> None:
+    """Lucide-style download icon (downward arrow into open tray)."""
+    lw = max(2, int(w * 0.085))
+    cx = w * 0.50
+    # Vertical shaft + arrowhead
+    d.line([(cx, h * 0.14), (cx, h * 0.64)], fill=color, width=lw)
+    d.line([(w * 0.30, h * 0.46), (cx, h * 0.66)], fill=color, width=lw)
+    d.line([(w * 0.70, h * 0.46), (cx, h * 0.66)], fill=color, width=lw)
+    # Open tray
+    d.line([(w * 0.16, h * 0.64), (w * 0.16, h * 0.84)], fill=color, width=lw)
+    d.line([(w * 0.16, h * 0.84), (w * 0.84, h * 0.84)], fill=color, width=lw)
+    d.line([(w * 0.84, h * 0.84), (w * 0.84, h * 0.64)], fill=color, width=lw)
+
+
+def _draw_check(d: ImageDraw.ImageDraw, w: int, h: int, color: str) -> None:
+    """Lucide-style subtle checkmark line icon."""
+    lw = max(2, int(w * 0.095))
+    d.line([(w * 0.18, h * 0.54), (w * 0.41, h * 0.76)], fill=color, width=lw)
+    d.line([(w * 0.41, h * 0.76), (w * 0.84, h * 0.28)], fill=color, width=lw)
+
+
+def _draw_arrow_up_circle(d: ImageDraw.ImageDraw, w: int, h: int, color: str) -> None:
+    """Lucide-style arrow-up-circle icon for app update checks."""
+    lw = max(2, int(w * 0.085))
+    pad = int(w * 0.10)
+    d.ellipse([pad, pad, w - pad, h - pad], outline=color, width=lw)
+    cx = w * 0.50
+    d.line([(cx, h * 0.70), (cx, h * 0.30)], fill=color, width=lw)
+    d.line([(w * 0.32, h * 0.46), (cx, h * 0.29)], fill=color, width=lw)
+    d.line([(w * 0.68, h * 0.46), (cx, h * 0.29)], fill=color, width=lw)
+
+
+def _draw_refresh(d: ImageDraw.ImageDraw, w: int, h: int, color: str) -> None:
+    """Lucide-style clockwise refresh arc with crisp arrowhead."""
+    lw = max(2, int(w * 0.085))
+    pad = int(w * 0.14)
+    d.arc([pad, pad, w - pad, h - pad], start=35, end=325, fill=color, width=lw)
+    # Arrowhead at top-right end of arc
+    d.line([(w * 0.84, h * 0.16), (w * 0.84, h * 0.40)], fill=color, width=lw)
+    d.line([(w * 0.60, h * 0.40), (w * 0.84, h * 0.40)], fill=color, width=lw)
+
+
+def _draw_file_text(d: ImageDraw.ImageDraw, w: int, h: int, color: str) -> None:
+    """Lucide-style document outline with folded corner and text lines."""
+    lw = max(2, int(w * 0.085))
+    pts = [
+        (w * 0.20, h * 0.12),
+        (w * 0.60, h * 0.12),
+        (w * 0.82, h * 0.34),
+        (w * 0.82, h * 0.88),
+        (w * 0.20, h * 0.88),
+    ]
+    for i in range(len(pts)):
+        d.line([pts[i], pts[(i + 1) % len(pts)]], fill=color, width=lw)
+    # Folded corner inner lines
+    d.line([(w * 0.60, h * 0.12), (w * 0.60, h * 0.34)], fill=color, width=lw)
+    d.line([(w * 0.60, h * 0.34), (w * 0.82, h * 0.34)], fill=color, width=lw)
+    # Text lines
+    d.line([(w * 0.34, h * 0.54), (w * 0.68, h * 0.54)], fill=color, width=lw)
+    d.line([(w * 0.34, h * 0.70), (w * 0.68, h * 0.70)], fill=color, width=lw)
+
+
 def render_app_logo_pil(size: int) -> Image.Image:
     """Render the coral-red YouWav waveform logo as a crisp supersampled RGBA PIL Image."""
     sw = size * SS
@@ -353,6 +415,26 @@ class IconSet:
         )
         self.external_link = _render_pair(
             (14, 14), _draw_external_link, light_color="#424A53", dark_color="#C9D1D9"
+        )
+        self.download = _render_pair(
+            (14, 14), _draw_download, light_color="#424A53", dark_color="#C9D1D9"
+        )
+        self.download_disabled = _render_pair(
+            (14, 14), _draw_download, light_color="#6E7781", dark_color="#6E7681"
+        )
+        self.check_disabled = _render_pair(
+            (14, 14), _draw_check, light_color="#6E7781", dark_color="#6E7681"
+        )
+        self.download_white = _render_single((14, 14), _draw_download, "#FFFFFF")
+        self.update_app = _render_pair(
+            (14, 14), _draw_arrow_up_circle, light_color="#424A53", dark_color="#C9D1D9"
+        )
+        self.update_app_white = _render_single((14, 14), _draw_arrow_up_circle, "#FFFFFF")
+        self.refresh = _render_pair(
+            (14, 14), _draw_refresh, light_color="#424A53", dark_color="#C9D1D9"
+        )
+        self.file_text = _render_pair(
+            (14, 14), _draw_file_text, light_color="#424A53", dark_color="#C9D1D9"
         )
         self.empty_queue = _render_pair(
             (46, 40), _draw_empty_queue, light_color="#94A3B8", dark_color="#6E7681"
